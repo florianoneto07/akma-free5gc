@@ -1,8 +1,8 @@
 # Changelog
 
-## V4 — 2026-12-23
+## V4 — 2026-12-24
 
-Tested on free5GC v4.2.3 and UERANSIM v3.2.6 (commit `85a0fbf`): `af/scripts/e2e.sh` with 469 checks, none failed, none skipped, with OpenSSL 4.1 and libcoap as the independent clients. Not yet followed on a clean install. Upgrading from V3: [docs/install.md](docs/install.md#14-upgrading-from-v3).
+Tested on free5GC v4.2.3 and UERANSIM v3.2.6 (commit `85a0fbf`): `af/scripts/e2e.sh` with 469 checks, none failed, none skipped, with OpenSSL 4.1 and libcoap as the independent clients, also on a clean install that followed only [docs/install.md](docs/install.md). Upgrading from V3: [docs/install.md](docs/install.md#14-upgrading-from-v3).
 
 ### Added
 

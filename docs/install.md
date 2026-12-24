@@ -94,6 +94,8 @@ The commands and the example configurations use the example topology:
 | AF host | 192.168.16.129 |
 | UERANSIM host (part 10) | 192.168.16.131 |
 
+**Give both hosts a fixed address.** The certificates carry the one of the revocation service, on the free5GC host, and without that service every TLS connection is refused. If that address changes after the installation, change it in `/etc/hosts` on both hosts, in the places below and in the copies of the configurations in `~/free5gc/config/`. Then run the first and the third commands of section 13.2 again, which remake the certificates that carry it, and the copy of section 13.5.
+
 The NFs, the AAnF and the AF reach each other by name (section 13.1), and the names resolve through `/etc/hosts`. With other addresses, change them in the commands and in these places:
 
 | Where | Fields |
@@ -111,7 +113,11 @@ The NFs, the AAnF and the AF reach each other by name (section 13.1), and the na
 | `uaclient` | `-connect`, default `192.168.16.129` with the port of the profile |
 | `e2e.sh` | its argument, `user@host` of the free5GC host |
 
-If you edit `nefcfg.yaml` after the configuration patch, `patch-nf.sh config revert` no longer reverses that patch. Revert by hand, or put your addresses in `free5gc/patches/config/0002-nef-akma.patch` before you apply it.
+If you edit `nefcfg.yaml` after the configuration patch, `patch-nf.sh config status` says `patches not applied`, also in the first lines of `e2e.sh`, and `revert` only works with 192.168.16.130 back in the file. To avoid both, change the address in the patches before section 13.3, on the free5GC host:
+
+```bash
+sed -i 's/192\.168\.16\.130/<address>/' ~/akma-free5gc/free5gc/patches/config/*.patch
+```
 
 **The PLMN.** The names and the certificates carry the home network domain of MCC 208 and MNC 93, `5gc.mnc093.mcc208.3gppnetwork.org` (TS 23.003 cl. 28.2), the PLMN of the free5GC guide. Another PLMN changes `domain`, the `O=` of the first name of `crl` and every name in `sba-entities.conf`, the names in every configuration, and `domain` of `capif` in `afcfg-capif.yaml`.
 
@@ -250,10 +256,10 @@ The log goes to `~/free5gc/log/aanf/aanf.log`. Look for `OAuth2 setting receive 
 mongosh --quiet free5gc --eval 'printjson(db.NfProfile.find({nfType: "AANF"}, {_id: 0}).toArray())'
 ```
 
-The profile must have `nfType: 'AANF'`, the `fqdn` of the AAnF, the `naanf-akma` service (version `v1`) and `aanfInfoList` with the RIDs. To check discovery, run on the free5GC host the `seed` that `deploy.sh` left in `~/akma-tools/`, outside the `PATH`:
+The profile must have `nfType: 'AANF'`, the `fqdn` of the AAnF, the `naanf-akma` service (version `v1`) and `aanfInfoList` with the RIDs. To check discovery, run on the free5GC host the `seed` that `deploy.sh` left in `~/akma-tools/`, outside the `PATH`. It asks as an AUSF, with a certificate of that type, which the NRF checks:
 
 ```bash
-~/akma-tools/seed discover --nrf https://nrf.5gc.mnc093.mcc208.3gppnetwork.org:8000 --routing-indicator 0000
+~/akma-tools/seed discover --nrf https://nrf.5gc.mnc093.mcc208.3gppnetwork.org:8000 --cert ~/free5gc/cert/sba/seed-ausf.pem --routing-indicator 0000
 ```
 
 The AAnF must be in the list. With a RID it does not serve, the answer is `null`. This is how the AUSF finds it in part 4 (TS 33.535 cl. 6.7). Every `heartBeatTimer` seconds, the AAnF log shows `Heart-beat sent to the NRF, next in 1m0s`.
@@ -618,7 +624,7 @@ What to try next, and what to expect:
 | wrong K_AF: `-akid` with the A-KID of the vector and `-kaf` with another value (`-kaf` is ignored with `-vector`) | `401` |
 | an A-KID the AAnF does not know (`-vector rid-012`) | `403 AKMA_KEY_NOT_AVAILABLE` |
 | another name in `Host` (`-vector testbed-ue -fqdn af2.akma.example`) | `421 MISDIRECTED_REQUEST` |
-| AF_ID outside the policy of the AAnF: a second AF with `fqdn: af2.akma.example` and other ports; the client with `-vector testbed-ue -fqdn af2.akma.example -connect <listen of that AF>` | `503 AANF_UNAVAILABLE` |
+| AF_ID outside the policy of the AAnF: a second AF with `fqdn: af2.akma.example` and only `digest-http`, on another port (the certificate of `digest-tls` names `af1`); the client with `-vector testbed-ue -fqdn af2.akma.example -connect <listen of that AF>` | `503 AANF_UNAVAILABLE` |
 | a certificate of another name in K.2: `-profile digest-tls -ca af/build/cert/ca.pem -vector testbed-ue -fqdn af2.akma.example` | the client ends the TLS before sending the A-KID |
 | PSK with the K_AF of another AF_ID: `-profile psk-tls13 -vector testbed-ue` | the handshake fails |
 
@@ -687,7 +693,17 @@ Expected: `8 vectors passed, 0 failed; 15 FQDN checks passed, 0 failed`. Three o
 
 ### 7.3 Authenticate at the AF from the UE
 
-On the UERANSIM host, put the Ua\* client and the test CA of the AF where the script looks for them: copy `af/build/bin/uaclient` from the AF host to `~/akma-free5gc/af/build/bin/` and `af/build/cert/ca.pem` to `~/akma-free5gc/af/build/cert/`. The client built on the AF host is static and runs on the UERANSIM host. The AAnF must have the context of the last authentication of the UE: if section 6.3 seeded the `testbed-ue` vector after the UE registered, run the new authentication of section 7.4 first. With the AF of part 6 up:
+Put the Ua\* client and the test CA of the AF on the UERANSIM host, where the script looks for them. The client built on the AF host is static and runs there. From the AF host:
+
+```bash
+ssh user@192.168.16.130 'mkdir -p ~/akma-free5gc/af/build/bin ~/akma-free5gc/af/build/cert'
+```
+
+```bash
+scp af/build/bin/uaclient user@192.168.16.130:akma-free5gc/af/build/bin/ && scp af/build/cert/ca.pem user@192.168.16.130:akma-free5gc/af/build/cert/
+```
+
+The AAnF must have the context of the last authentication of the UE: if section 6.3 seeded the `testbed-ue` vector after the UE registered, run the new authentication of section 7.4 first. With the AF of part 6 up, on the UERANSIM host:
 
 ```bash
 sudo ~/akma-free5gc/af/scripts/ue-netns.sh ua -profile psk-tls13 -n 2
@@ -1165,7 +1181,7 @@ The command shows the answer of the NEF, `{"apiInvokerId":"842b9bf2-…","aefs":
 [WARN][AF][CAPIF] Authorization of API invoker 842b9bf2-… revoked by the CCF for d74e103d-… (UNEXPECTED_REASON): access token discarded
 ```
 
-From then on, the AF asks for no K_AF, and the UE gets `503 AANF_UNAVAILABLE`. To go back, stop the AF, delete its state, `af/build/capif/af1-external.json`, and start it again: it onboards as a new invoker. The credential of section 12.2 has to be still valid; issue another one if it expired.
+From then on, the AF asks for no K_AF: in K.2 the UE gets `503 AANF_UNAVAILABLE`, and in the PSK profiles the handshake fails. To go back, stop the AF, delete its state, `af/build/capif/af1-external.json`, and start it again: it onboards as a new invoker. The credential of section 12.2 has to be still valid; issue another one if it expired.
 
 ### 12.5 Invocation logs
 
@@ -1233,6 +1249,8 @@ The revocation service serves the CA of the CCF too, and the NEF reads the certi
 ```bash
 ~/akma-free5gc/free5gc/scripts/make-capif-certs.sh ~/free5gc/cert 192.168.16.130
 ```
+
+With the OpenSSL of Ubuntu 18.04, `Can't load …/.rnd into RNG` is only a warning: the certificates are made.
 
 ### 13.3 `openapi`, `util` and the NFs
 
