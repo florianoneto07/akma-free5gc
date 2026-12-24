@@ -1,0 +1,99 @@
+diff --git a/internal/sbi/processor/akma.go b/internal/sbi/processor/akma.go
+index 2c63575..69a0272 100644
+--- a/internal/sbi/processor/akma.go
++++ b/internal/sbi/processor/akma.go
+@@ -65,8 +65,9 @@ func (p *Processor) registerAkma(req akmaRequest, plmns []models.PlmnId) {
+ }
+ 
+ // buildAkmaKeyInfo derives K_AKMA (TS 33.535 A.2) and the A-KID (cl. 6.1,
+-// A.3) from K_AUSF. The SUPI of the KDF is the IMSI without "imsi-"
+-// (TS 33.501 A.7.0); the "supi" attribute keeps the SBI form (TS 29.571).
++// A.3) from K_AUSF. The SUPI of the KDF is P0 of TS 33.501 A.7.0: the IMSI
++// without "imsi-", or the NAI of a SUPI of type NSI, GCI or GLI; the "supi"
++// attribute keeps the SBI form (TS 29.571).
+ func buildAkmaKeyInfo(req akmaRequest, plmns []models.PlmnId) (models.AkmaKeyInfo, error) {
+ 	param, err := supi.FromSBI(req.supi)
+ 	if err != nil {
+@@ -81,9 +82,14 @@ func buildAkmaKeyInfo(req akmaRequest, plmns []models.PlmnId) (models.AkmaKeyInf
+ 	if err != nil {
+ 		return models.AkmaKeyInfo{}, fmt.Errorf("routingId from the UDM: %w", err)
+ 	}
+-	hn, err := homeNetwork(req.supiOrSuci, string(param), plmns)
+-	if err != nil {
+-		return models.AkmaKeyInfo{}, err
++	// The realm of the A-KID is the Home Network Identifier: the MCC and the
++	// MNC of an IMSI, or the realm of the NAI of the other SUPI types
++	// (TS 23.003 cl. 2.2B), which derive.AKID takes from the SUPI.
++	var hn akid.HomeNetwork
++	if _, nai := param.Realm(); !nai {
++		if hn, err = homeNetwork(req.supiOrSuci, string(param), plmns); err != nil {
++			return models.AkmaKeyInfo{}, err
++		}
+ 	}
+ 	kAkma, err := derive.KAkma(kAusf, param)
+ 	if err != nil {
+diff --git a/internal/sbi/processor/akma_test.go b/internal/sbi/processor/akma_test.go
+index 086f796..b1461d4 100644
+--- a/internal/sbi/processor/akma_test.go
++++ b/internal/sbi/processor/akma_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"net/http/httptest"
++	"os"
+ 	"strconv"
+ 	"sync"
+ 	"testing"
+@@ -49,16 +50,47 @@ func TestBuildAkmaKeyInfoMatchesOracle(t *testing.T) {
+ 	}
+ }
+ 
++// TestBuildAkmaKeyInfoSupiTypes checks the SUPI types other than IMSI
++// against the oracle: P0 is the NAI (TS 33.501 A.7.0), and the realm of the
++// A-KID is the one of the NAI (TS 23.003 cl. 2.2B), with or without a PLMN in
++// plmnSupportList.
++func TestBuildAkmaKeyInfoSupiTypes(t *testing.T) {
++	raw, err := os.ReadFile("../../../../../../akma-free5gc/shared/akma/testdata/vectors.json")
++	require.NoError(t, err)
++	var f struct {
++		SupiTypeVectors []struct {
++			Name  string            `json:"name"`
++			KAusf string            `json:"k_ausf"`
++			Supi  string            `json:"supi"`
++			RID   string            `json:"rid"`
++			KAkma string            `json:"k_akma"`
++			AKID  map[string]string `json:"a_kid"`
++		} `json:"supi_type_vectors"`
++	}
++	require.NoError(t, json.Unmarshal(raw, &f))
++	require.NotEmpty(t, f.SupiTypeVectors)
++	for _, v := range f.SupiTypeVectors {
++		for _, plmns := range [][]models.PlmnId{nil, testPlmns} {
++			info, err := buildAkmaKeyInfo(akmaRequest{supi: v.Supi, supiOrSuci: v.Supi, kausf: v.KAusf, routingId: v.RID}, plmns)
++			require.NoError(t, err, v.Name)
++			require.Equal(t, v.Supi, info.Supi, v.Name)
++			require.Equal(t, v.AKID["base64"], info.AKId, v.Name)
++			require.Equal(t, v.KAkma, info.KAkma, v.Name)
++		}
++	}
++}
++
+ func TestBuildAkmaKeyInfoErrors(t *testing.T) {
+ 	cases := map[string]struct {
+ 		req   akmaRequest
+ 		plmns []models.PlmnId
+ 	}{
+-		"NAI (IMSI only)": {akmaRequest{supi: "nai-user@example.com", supiOrSuci: vecSuci, kausf: vecKausf, routingId: "0000"}, testPlmns},
+-		"K_AUSF not hex":  {akmaRequest{supi: vecSupi, supiOrSuci: vecSuci, kausf: "zz", routingId: "0000"}, testPlmns},
+-		"no routingId":    {akmaRequest{supi: vecSupi, supiOrSuci: vecSuci, kausf: vecKausf}, testPlmns},
+-		"RID of 5 digits": {akmaRequest{supi: vecSupi, supiOrSuci: vecSuci, kausf: vecKausf, routingId: "00000"}, testPlmns},
+-		"SUPI, no PLMN":   {akmaRequest{supi: vecSupi, supiOrSuci: vecSupi, kausf: vecKausf, routingId: "0000"}, nil},
++		"unknown SUPI type": {akmaRequest{supi: "foo-user@example.com", supiOrSuci: vecSuci, kausf: vecKausf, routingId: "0000"}, testPlmns},
++		"NAI without realm": {akmaRequest{supi: "nai-user", supiOrSuci: "nai-user", kausf: vecKausf, routingId: "0"}, testPlmns},
++		"K_AUSF not hex":    {akmaRequest{supi: vecSupi, supiOrSuci: vecSuci, kausf: "zz", routingId: "0000"}, testPlmns},
++		"no routingId":      {akmaRequest{supi: vecSupi, supiOrSuci: vecSuci, kausf: vecKausf}, testPlmns},
++		"RID of 5 digits":   {akmaRequest{supi: vecSupi, supiOrSuci: vecSuci, kausf: vecKausf, routingId: "00000"}, testPlmns},
++		"SUPI, no PLMN":     {akmaRequest{supi: vecSupi, supiOrSuci: vecSupi, kausf: vecKausf, routingId: "0000"}, nil},
+ 		"SUPI, two PLMNs": {akmaRequest{supi: vecSupi, supiOrSuci: vecSupi, kausf: vecKausf, routingId: "0000"},
+ 			[]models.PlmnId{{Mcc: "208", Mnc: "93"}, {Mcc: "208", Mnc: "930"}}},
+ 	}

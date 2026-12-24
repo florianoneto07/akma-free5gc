@@ -28,6 +28,9 @@ type keys struct {
 	expiry time.Duration
 }
 
+// testAanfList is an AAnF that is never reached: the tests give their keys.
+var testAanfList = []config.Aanf{{URI: "http://127.0.0.1:1", RoutingIndicators: []string{"0000"}}}
+
 func kafOf(afID string) kdf.Key {
 	var k kdf.Key
 	copy(k[:], afID)
@@ -76,7 +79,7 @@ func startAF(t *testing.T, typ string, expiry time.Duration) (string, *keys) {
 		l.Close()
 	}
 	c := config.Config{Configuration: config.Configuration{
-		FQDN: fqdn, AanfURI: "http://127.0.0.1:1", Profiles: []config.Profile{{Type: typ, Listen: addr}},
+		FQDN: fqdn, AanfList: testAanfList, Profiles: []config.Profile{{Type: typ, Listen: addr}},
 	}}
 	s, err := c.Settings()
 	if err != nil {

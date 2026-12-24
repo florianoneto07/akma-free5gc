@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
 	"os"
@@ -84,5 +85,54 @@ func TestSubjectName(t *testing.T) {
 		0x31, 0x0d, 0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, '0', 'a', '1', 'b'}
 	if string(der) != string(want) {
 		t.Fatalf("subject %x, want %x", der, want)
+	}
+}
+
+// tokenCertificate makes a certificate of pub issued by the CA caCert with
+// key caKey, with the given key usage and extended key usages.
+func tokenCertificate(t *testing.T, pub *ecdsa.PublicKey, caCert *x509.Certificate, caKey *ecdsa.PrivateKey,
+	usage x509.KeyUsage, eku []asn1.ObjectIdentifier,
+) *x509.Certificate {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(7), Subject: pkix.Name{Organization: []string{"AKMA test"}, CommonName: "CCF access token signing"},
+		NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: usage, UnknownExtKeyUsage: eku,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	return cert
+}
+
+// TestCheckTokenCertificate checks the certificate of the key of the access
+// tokens (TS 33.310 table 6.1.3c.3-2; RFC 9509 cl. 3).
+func TestCheckTokenCertificate(t *testing.T) {
+	caKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	ca := caCertificate(t, caKey)
+	otherKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	other := caCertificate(t, otherKey)
+	token, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	second, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	eku := []asn1.ObjectIdentifier{oidOAuthAccessTokenSigning}
+	sign := x509.KeyUsageDigitalSignature
+
+	if err := checkTokenCertificate(tokenCertificate(t, &token.PublicKey, ca, caKey, sign, eku), ca, &token.PublicKey); err != nil {
+		t.Fatalf("valid certificate: %v", err)
+	}
+	for name, c := range map[string]struct {
+		cert *x509.Certificate
+		ca   *x509.Certificate
+	}{
+		"another key":         {tokenCertificate(t, &second.PublicKey, ca, caKey, sign, eku), ca},
+		"another CA":          {tokenCertificate(t, &token.PublicKey, other, otherKey, sign, eku), ca},
+		"no digitalSignature": {tokenCertificate(t, &token.PublicKey, ca, caKey, x509.KeyUsageKeyAgreement, eku), ca},
+		"no EKU":              {tokenCertificate(t, &token.PublicKey, ca, caKey, sign, nil), ca},
+	} {
+		if err := checkTokenCertificate(c.cert, c.ca, &token.PublicKey); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

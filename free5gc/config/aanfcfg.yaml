@@ -36,7 +36,10 @@ configuration:
     authorizedAfs: # local policy, TS 33.535 cl. 6.2.1 step 2; one AF_ID per Ua* profile and cipher suite
       # "<FQDN>.<Ua* security protocol id>", each with the NF instances of the AF
       # that may request its K_AF: the ones of their client certificates
-      # (TS 33.501 cl. 13.1.0)
+      # (TS 33.501 cl. 13.1.0). ueId: the identity of the UE given with K_AF
+      # (TS 33.535 cl. 6.2.1 step 8): supi, the default, or gpsi, the GPSI the
+      # UDM gives for the AF_ID (steps 3 and 4), only to an AF that supports
+      # AKMA_GPSI_Support (TS 29.535 cl. 4.2.2.3.2)
       - afId: af1.akma.example.0100011301 # Digest in TLS 1.3 (TS 24.109 K.2), TLS_AES_128_GCM_SHA256 (TS 33.220 H.3)
         nfInstanceIds:
           - 2170454b-4cfa-406a-a77c-2137042b54b4
@@ -67,6 +70,10 @@ configuration:
       - afId: af1.akma.example.FF00000001 # simplified Ua*, test only (TS 33.220 H.2 NOTE 2)
         nfInstanceIds:
           - 2170454b-4cfa-406a-a77c-2137042b54b4
+      - afId: af7.akma.example.FF00000001 # test only: the GPSI of the UE to an AF inside the operator network (checks M16 to M25)
+        nfInstanceIds:
+          - 2170454b-4cfa-406a-a77c-2137042b54b4
+        ueId: gpsi
     authorizedNefs: # K_AF requests relayed by a NEF for external AFs, TS 33.535 cl. 6.3
       - nfInstanceIds: # the NEF: the NF instance of its client certificate (TS 33.501 cl. 13.1.0)
           - 8e73ad07-906c-4952-93ac-cd32bbb076ed
@@ -81,6 +88,7 @@ configuration:
           - af1.akma.example.0100000009
           - af1.akma.example.0100000008
           - af1.akma.example.FF00000001
+          - af6.akma.example.FF00000001 # test only: the GPSI (external ID) of the UE through the NEF (checks M10 to M15)
 
 logger: # log output setting
   enable: true # true or false

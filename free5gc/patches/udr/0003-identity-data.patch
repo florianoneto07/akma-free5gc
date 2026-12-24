@@ -1,0 +1,220 @@
+diff --git a/internal/sbi/processor/query_identity_data_by_supi_or_gpsi_document.go b/internal/sbi/processor/query_identity_data_by_supi_or_gpsi_document.go
+index a3baf34..6a3728e 100644
+--- a/internal/sbi/processor/query_identity_data_by_supi_or_gpsi_document.go
++++ b/internal/sbi/processor/query_identity_data_by_supi_or_gpsi_document.go
+@@ -11,25 +11,26 @@ package processor
+ 
+ import (
+ 	"net/http"
++	"slices"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"go.mongodb.org/mongo-driver/bson"
+ 
++	"github.com/free5gc/openapi"
+ 	"github.com/free5gc/openapi/models"
+ 	"github.com/free5gc/udr/internal/logger"
+ 	"github.com/free5gc/util/metrics/sbi"
+ )
+ 
++// GetIdentityDataProcedure returns the identity data of a UE (TS 29.505
++// cl. 5.2.23; table 5.4.2.7-1), found by its SUPI or by any of its GPSIs.
++// The document of the UE in subscriptionData.identityData has the "ueId" and
++// the "gpsi" that the web console stores, and may have "gpsiList",
++// "allowedAfIds" and "afIdGpsis", with the names of TS 29.505.
+ func (p *Processor) GetIdentityDataProcedure(c *gin.Context, collName string, ueId string) {
+ 	logger.DataRepoLog.Debugf("Handle GetIdentityDataProcedure: %+v", ueId)
+-	filter := bson.M{
+-		"$or": []bson.M{
+-			{"gpsi": ueId},
+-			{"ueId": ueId},
+-		},
+-	}
+ 
+-	data, pd := p.GetDataFromDB(collName, filter)
++	data, pd := p.GetDataFromDB(collName, identityDataFilter(ueId))
+ 	if pd != nil {
+ 		logger.DataRepoLog.Errorf("GetIdentityDataProcedure err: %+v", pd)
+ 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+@@ -37,15 +38,67 @@ func (p *Processor) GetIdentityDataProcedure(c *gin.Context, collName string, ue
+ 		return
+ 	}
+ 
+-	res := models.IdentityData{}
+-	gpsi, ok := data["gpsi"]
+-	if ok {
+-		res.GpsiList = append(res.GpsiList, gpsi.(string))
++	res, err := identityDataOf(data)
++	if err != nil {
++		pd = openapi.ProblemDetailsSystemFailure(err.Error())
++		logger.DataRepoLog.Errorf("GetIdentityDataProcedure err: %+v", pd)
++		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
++		c.JSON(int(pd.Status), pd)
++		return
++	}
++	c.JSON(http.StatusOK, res)
++}
++
++// identityDataFilter finds the document of a UE by its SUPI, by the GPSI of
++// the web console, by a GPSI of the list or by the GPSI of an AF.
++func identityDataFilter(ueId string) bson.M {
++	return bson.M{
++		"$or": []bson.M{
++			{"ueId": ueId},
++			{"gpsi": ueId},
++			{"gpsiList": ueId},
++			{"$expr": bson.M{"$in": bson.A{ueId, bson.M{"$map": bson.M{
++				"input": bson.M{"$objectToArray": bson.M{"$ifNull": bson.A{"$afIdGpsis", bson.M{}}}},
++				"as":    "afGpsi",
++				"in":    "$$afGpsi.v",
++			}}}}},
++		},
+ 	}
++}
+ 
+-	ueID, ok := data["ueId"]
+-	if ok {
+-		res.SupiList = append(res.SupiList, ueID.(string))
++// identityDoc is the document of a UE in subscriptionData.identityData.
++type identityDoc struct {
++	UeId         string            `bson:"ueId"`
++	Gpsi         string            `bson:"gpsi"`
++	GpsiList     []string          `bson:"gpsiList"`
++	AllowedAfIds []string          `bson:"allowedAfIds"`
++	AfIdGpsis    map[string]string `bson:"afIdGpsis"`
++}
++
++// identityDataOf turns the document of a UE into the IdentityData of
++// TS 29.505 table 5.4.2.7-1: the SUPI in "supiList"; in "gpsiList", the
++// GPSI of the web console, then those of the list, without repetition; the
++// allowed AFs and the GPSIs of the AFs as stored. The UDM checks that each
++// GPSI is valid.
++func identityDataOf(data map[string]interface{}) (models.IdentityData, error) {
++	var res models.IdentityData
++	raw, err := bson.Marshal(data)
++	if err != nil {
++		return res, err
+ 	}
+-	c.JSON(http.StatusOK, res)
++	var doc identityDoc
++	if err = bson.Unmarshal(raw, &doc); err != nil {
++		return res, err
++	}
++	if doc.UeId != "" {
++		res.SupiList = []string{doc.UeId}
++	}
++	for _, gpsi := range append([]string{doc.Gpsi}, doc.GpsiList...) {
++		if gpsi != "" && !slices.Contains(res.GpsiList, gpsi) {
++			res.GpsiList = append(res.GpsiList, gpsi)
++		}
++	}
++	res.AllowedAfIds = doc.AllowedAfIds
++	res.AfIdGpsis = doc.AfIdGpsis
++	return res, nil
+ }
+diff --git a/internal/sbi/processor/query_identity_data_test.go b/internal/sbi/processor/query_identity_data_test.go
+new file mode 100644
+index 0000000..840575e
+--- /dev/null
++++ b/internal/sbi/processor/query_identity_data_test.go
+@@ -0,0 +1,100 @@
++package processor
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"go.mongodb.org/mongo-driver/bson"
++	"go.mongodb.org/mongo-driver/bson/primitive"
++
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/udr/internal/database"
++	"github.com/free5gc/udr/internal/util"
++)
++
++// identityDb answers GetDataFromDB with one document, as the MongoDB driver
++// decodes it, and keeps the filter.
++type identityDb struct {
++	database.DbConnector
++	doc    map[string]interface{}
++	filter bson.M
++}
++
++func (d *identityDb) GetDataFromDB(collName string, filter bson.M) (map[string]interface{}, *models.ProblemDetails) {
++	d.filter = filter
++	if d.doc == nil {
++		return nil, util.ProblemDetailsNotFound("DATA_NOT_FOUND")
++	}
++	return d.doc, nil
++}
++
++func getIdentityData(t *testing.T, doc map[string]interface{}, ueId string) (*httptest.ResponseRecorder, *identityDb) {
++	t.Helper()
++	db := &identityDb{doc: doc}
++	p := &Processor{DbConnector: db}
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	p.GetIdentityDataProcedure(c, "subscriptionData.identityData", ueId)
++	return rec, db
++}
++
++func TestGetIdentityData(t *testing.T) {
++	const supi = "imsi-208930000000001"
++
++	t.Run("document of the web console", func(t *testing.T) {
++		rec, _ := getIdentityData(t, map[string]interface{}{"ueId": supi, "gpsi": "msisdn-5511999990001"}, supi)
++		require.Equal(t, http.StatusOK, rec.Code)
++		var res models.IdentityData
++		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
++		require.Equal(t, models.IdentityData{SupiList: []string{supi}, GpsiList: []string{"msisdn-5511999990001"}}, res)
++	})
++
++	t.Run("lists of TS 29.505 table 5.4.2.7-1", func(t *testing.T) {
++		doc := map[string]interface{}{
++			"ueId":         supi,
++			"gpsi":         "msisdn-5511999990001",
++			"gpsiList":     primitive.A{"extid-ue1@akma.example", "msisdn-5511999990001"},
++			"allowedAfIds": primitive.A{"af1.akma.example.FF00000001"},
++			"afIdGpsis":    primitive.D{{Key: "af1.akma.example.FF00000001", Value: "extid-af1-user@akma.example"}},
++		}
++		rec, _ := getIdentityData(t, doc, "extid-ue1@akma.example")
++		require.Equal(t, http.StatusOK, rec.Code)
++		var res models.IdentityData
++		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
++		require.Equal(t, models.IdentityData{
++			SupiList:     []string{supi},
++			GpsiList:     []string{"msisdn-5511999990001", "extid-ue1@akma.example"},
++			AllowedAfIds: []string{"af1.akma.example.FF00000001"},
++			AfIdGpsis:    map[string]string{"af1.akma.example.FF00000001": "extid-af1-user@akma.example"},
++		}, res)
++	})
++
++	t.Run("the blank MSISDN of the web console is returned as stored", func(t *testing.T) {
++		rec, _ := getIdentityData(t, map[string]interface{}{"ueId": supi, "gpsi": "msisdn-"}, supi)
++		require.Equal(t, http.StatusOK, rec.Code)
++		require.JSONEq(t, `{"supiList":["`+supi+`"],"gpsiList":["msisdn-"]}`, rec.Body.String())
++	})
++
++	t.Run("no document", func(t *testing.T) {
++		rec, _ := getIdentityData(t, nil, supi)
++		require.Equal(t, http.StatusNotFound, rec.Code)
++	})
++
++	t.Run("the filter looks for the SUPI and every stored GPSI", func(t *testing.T) {
++		_, db := getIdentityData(t, nil, "extid-af1-user@akma.example")
++		or, ok := db.filter["$or"].([]bson.M)
++		require.True(t, ok)
++		require.Len(t, or, 4)
++		require.Equal(t, bson.M{"ueId": "extid-af1-user@akma.example"}, or[0])
++		require.Equal(t, bson.M{"gpsi": "extid-af1-user@akma.example"}, or[1])
++		require.Equal(t, bson.M{"gpsiList": "extid-af1-user@akma.example"}, or[2])
++		require.Contains(t, or[3], "$expr")
++		// The filter is valid BSON.
++		_, err := bson.Marshal(db.filter)
++		require.NoError(t, err)
++	})
++}

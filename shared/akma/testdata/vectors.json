@@ -224,6 +224,143 @@
       "k_af_base64": "AMFoRcLk4SVnVbhLsG2U4uZZ2LpTxZ6HT8FJv/1eoEs="
     }
   ],
+  "supi_type_vectors": [
+    {
+      "name": "supi-nai",
+      "note": "Network specific identifier (TS 23.003 cl. 28.7.2), realm of the NAI as home network",
+      "k_ausf": "cc54e4634b3b15dfe935d8d82e7c2685f88e662f3edbca137da2b83272588c26",
+      "supi": "nai-akma-user-0001@operator.com",
+      "supi_kdf_param": "akma-user-0001@operator.com",
+      "mcc": null,
+      "mnc": null,
+      "rid": "0000",
+      "fqdn": "af1.akma.example",
+      "ua_star_id": "FF00000001",
+      "s_k_akma": "80414b4d410004616b6d612d757365722d30303031406f70657261746f722e636f6d001b",
+      "k_akma": "afe0b3f5cb7c53c127765fcf0a67e1f522ddc22f6f93e62dc252bd51d609eb17",
+      "s_a_tid": "81412d5449440005616b6d612d757365722d30303031406f70657261746f722e636f6d001b",
+      "a_tid": "14b2af95ce684f828aca038abe5fb9b9e5f675f6a45423615753510b6c35e2fb",
+      "realm": "operator.com",
+      "a_kid": {
+        "base64": "rid0000.atidFLKvlc5oT4KKygOKvl+5ueX2dfakVCNhV1NRC2w14vs=@operator.com",
+        "base64url": "rid0000.atidFLKvlc5oT4KKygOKvl-5ueX2dfakVCNhV1NRC2w14vs=@operator.com",
+        "hex": "rid0000.atid14b2af95ce684f828aca038abe5fb9b9e5f675f6a45423615753510b6c35e2fb@operator.com"
+      },
+      "af_id_transport": "af1.akma.example.FF00000001",
+      "af_id_kdf_param": "6166312e616b6d612e6578616d706c65ff00000001",
+      "s_k_af": "826166312e616b6d612e6578616d706c65ff000000010015",
+      "k_af": "089c6fc5f540587da1f528f173ac2bba31896ad480c950c45cf099f226552f1f",
+      "k_af_base64": "CJxvxfVAWH2h9Sjxc6wrujGJatSAyVDEXPCZ8iZVLx8="
+    },
+    {
+      "name": "supi-gci",
+      "note": "Global Cable Identifier, TS 23.003 cl. 28.15.2 EXAMPLE 1",
+      "k_ausf": "9309707b3cc9389c61bd36f81e88246e5e4cd4a2d78933afa24532f8163e0de1",
+      "supi": "gci-00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org",
+      "supi_kdf_param": "00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org",
+      "mcc": null,
+      "mnc": null,
+      "rid": "0",
+      "fqdn": "af1.akma.example",
+      "ua_star_id": "FF00000001",
+      "s_k_akma": "80414b4d41000430302d30302d35452d30302d35332d3030403567632e6d6e633031322e6d63633334352e336770706e6574776f726b2e6f72670033",
+      "k_akma": "2cf3b7ad09773645699a6396a21f33a99ba3f2bcc578f505f7dbb8e732b054c0",
+      "s_a_tid": "81412d544944000530302d30302d35452d30302d35332d3030403567632e6d6e633031322e6d63633334352e336770706e6574776f726b2e6f72670033",
+      "a_tid": "974376722b2bc4d6efae3fb429dfaa02672087c8cf2ebca00dd70c1e68e586b1",
+      "realm": "5gc.mnc012.mcc345.3gppnetwork.org",
+      "a_kid": {
+        "base64": "rid0.atidl0N2cisrxNbvrj+0Kd+qAmcgh8jPLrygDdcMHmjlhrE=@5gc.mnc012.mcc345.3gppnetwork.org",
+        "base64url": "rid0.atidl0N2cisrxNbvrj-0Kd-qAmcgh8jPLrygDdcMHmjlhrE=@5gc.mnc012.mcc345.3gppnetwork.org",
+        "hex": "rid0.atid974376722b2bc4d6efae3fb429dfaa02672087c8cf2ebca00dd70c1e68e586b1@5gc.mnc012.mcc345.3gppnetwork.org"
+      },
+      "af_id_transport": "af1.akma.example.FF00000001",
+      "af_id_kdf_param": "6166312e616b6d612e6578616d706c65ff00000001",
+      "s_k_af": "826166312e616b6d612e6578616d706c65ff000000010015",
+      "k_af": "1d32d62d07de4ee9545f62a11053583548feaa813f5fa4875ed3eb278072c226",
+      "k_af_base64": "HTLWLQfeTulUX2KhEFNYNUj+qoE/X6SHXtPrJ4BywiY="
+    },
+    {
+      "name": "supi-gli",
+      "note": "Global Line Identifier, base64 of the line ID (TS 23.003 cl. 28.16.4)",
+      "k_ausf": "e34c7ad6a86b5dbaf988eeba98415a96d4621994a882b912f2e71234d5b61c15",
+      "supi": "gli-bGluZS0wMDAx@operator.com",
+      "supi_kdf_param": "bGluZS0wMDAx@operator.com",
+      "mcc": null,
+      "mnc": null,
+      "rid": "0",
+      "fqdn": "af1.akma.example",
+      "ua_star_id": "FF00000001",
+      "s_k_akma": "80414b4d41000462476c755a5330774d444178406f70657261746f722e636f6d0019",
+      "k_akma": "d4f43cdcb3d8bf5c2f46474293d851b6adbaff54b24e6578ab1aab1ee2a8ba05",
+      "s_a_tid": "81412d544944000562476c755a5330774d444178406f70657261746f722e636f6d0019",
+      "a_tid": "cc56c343f9e3db95d77cbd2687303136a4269e240168c73f71c7fb7b06801674",
+      "realm": "operator.com",
+      "a_kid": {
+        "base64": "rid0.atidzFbDQ/nj25XXfL0mhzAxNqQmniQBaMc/ccf7ewaAFnQ=@operator.com",
+        "base64url": "rid0.atidzFbDQ_nj25XXfL0mhzAxNqQmniQBaMc_ccf7ewaAFnQ=@operator.com",
+        "hex": "rid0.atidcc56c343f9e3db95d77cbd2687303136a4269e240168c73f71c7fb7b06801674@operator.com"
+      },
+      "af_id_transport": "af1.akma.example.FF00000001",
+      "af_id_kdf_param": "6166312e616b6d612e6578616d706c65ff00000001",
+      "s_k_af": "826166312e616b6d612e6578616d706c65ff000000010015",
+      "k_af": "cfbe3957aa3e802d2a8fcf52439eb79d89be2ba1d6f615faabb80f37859aab17",
+      "k_af_base64": "z745V6o+gC0qj89SQ563nYm+K6HW9hX6q7gPN4Waqxc="
+    },
+    {
+      "name": "supi-nai-nfkc",
+      "note": "Fullwidth username; NFKC (TS 33.220 B.2.1.2) makes it equal to supi-nai",
+      "k_ausf": "cc54e4634b3b15dfe935d8d82e7c2685f88e662f3edbca137da2b83272588c26",
+      "supi": "nai-ａｋｍａ-user-0001@operator.com",
+      "supi_kdf_param": "akma-user-0001@operator.com",
+      "mcc": null,
+      "mnc": null,
+      "rid": "0000",
+      "fqdn": "af1.akma.example",
+      "ua_star_id": "FF00000001",
+      "s_k_akma": "80414b4d410004616b6d612d757365722d30303031406f70657261746f722e636f6d001b",
+      "k_akma": "afe0b3f5cb7c53c127765fcf0a67e1f522ddc22f6f93e62dc252bd51d609eb17",
+      "s_a_tid": "81412d5449440005616b6d612d757365722d30303031406f70657261746f722e636f6d001b",
+      "a_tid": "14b2af95ce684f828aca038abe5fb9b9e5f675f6a45423615753510b6c35e2fb",
+      "realm": "operator.com",
+      "a_kid": {
+        "base64": "rid0000.atidFLKvlc5oT4KKygOKvl+5ueX2dfakVCNhV1NRC2w14vs=@operator.com",
+        "base64url": "rid0000.atidFLKvlc5oT4KKygOKvl-5ueX2dfakVCNhV1NRC2w14vs=@operator.com",
+        "hex": "rid0000.atid14b2af95ce684f828aca038abe5fb9b9e5f675f6a45423615753510b6c35e2fb@operator.com"
+      },
+      "af_id_transport": "af1.akma.example.FF00000001",
+      "af_id_kdf_param": "6166312e616b6d612e6578616d706c65ff00000001",
+      "s_k_af": "826166312e616b6d612e6578616d706c65ff000000010015",
+      "k_af": "089c6fc5f540587da1f528f173ac2bba31896ad480c950c45cf099f226552f1f",
+      "k_af_base64": "CJxvxfVAWH2h9Sjxc6wrujGJatSAyVDEXPCZ8iZVLx8="
+    },
+    {
+      "name": "supi-nai-as-gci",
+      "note": "The NAI of supi-gci as a network specific identifier: the type is not in the KDF",
+      "k_ausf": "9309707b3cc9389c61bd36f81e88246e5e4cd4a2d78933afa24532f8163e0de1",
+      "supi": "nai-00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org",
+      "supi_kdf_param": "00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org",
+      "mcc": null,
+      "mnc": null,
+      "rid": "0",
+      "fqdn": "af1.akma.example",
+      "ua_star_id": "FF00000001",
+      "s_k_akma": "80414b4d41000430302d30302d35452d30302d35332d3030403567632e6d6e633031322e6d63633334352e336770706e6574776f726b2e6f72670033",
+      "k_akma": "2cf3b7ad09773645699a6396a21f33a99ba3f2bcc578f505f7dbb8e732b054c0",
+      "s_a_tid": "81412d544944000530302d30302d35452d30302d35332d3030403567632e6d6e633031322e6d63633334352e336770706e6574776f726b2e6f72670033",
+      "a_tid": "974376722b2bc4d6efae3fb429dfaa02672087c8cf2ebca00dd70c1e68e586b1",
+      "realm": "5gc.mnc012.mcc345.3gppnetwork.org",
+      "a_kid": {
+        "base64": "rid0.atidl0N2cisrxNbvrj+0Kd+qAmcgh8jPLrygDdcMHmjlhrE=@5gc.mnc012.mcc345.3gppnetwork.org",
+        "base64url": "rid0.atidl0N2cisrxNbvrj-0Kd-qAmcgh8jPLrygDdcMHmjlhrE=@5gc.mnc012.mcc345.3gppnetwork.org",
+        "hex": "rid0.atid974376722b2bc4d6efae3fb429dfaa02672087c8cf2ebca00dd70c1e68e586b1@5gc.mnc012.mcc345.3gppnetwork.org"
+      },
+      "af_id_transport": "af1.akma.example.FF00000001",
+      "af_id_kdf_param": "6166312e616b6d612e6578616d706c65ff00000001",
+      "s_k_af": "826166312e616b6d612e6578616d706c65ff000000010015",
+      "k_af": "1d32d62d07de4ee9545f62a11053583548feaa813f5fa4875ed3eb278072c226",
+      "k_af_base64": "HTLWLQfeTulUX2KhEFNYNUj+qoE/X6SHXtPrJ4BywiY="
+    }
+  ],
   "equalities": [
     {
       "field": "k_af",
@@ -248,6 +385,30 @@
       "a": "testbed-ue",
       "b": "ua-tls13",
       "equal": false
+    },
+    {
+      "field": "k_akma",
+      "a": "supi-nai",
+      "b": "supi-nai-nfkc",
+      "equal": true
+    },
+    {
+      "field": "a_kid",
+      "a": "supi-nai",
+      "b": "supi-nai-nfkc",
+      "equal": true
+    },
+    {
+      "field": "k_akma",
+      "a": "supi-gci",
+      "b": "supi-nai-as-gci",
+      "equal": true
+    },
+    {
+      "field": "a_kid",
+      "a": "supi-gci",
+      "b": "supi-nai-as-gci",
+      "equal": true
     }
   ],
   "counterexamples": [
@@ -264,6 +425,13 @@
       "wrong_input": "af1.akma.example.FF00000001",
       "k_af": "47cc3fc0ad14d217d057482894521f30239353f84748b7e78b0e5e8bd29a79ef",
       "note": "AfId transport string used as P0; differs from the correct k_af"
+    },
+    {
+      "name": "supi-with-nai-prefix",
+      "vector": "supi-nai",
+      "wrong_input": "nai-akma-user-0001@operator.com",
+      "k_akma": "789e109242bcfda3b689cb88d14ffd1221bee144baf55eb052e8d10ad2ce9a27",
+      "note": "SBI SUPI used as P1; differs from the correct k_akma. It is itself a valid NAI, so no check can refuse it"
     }
   ]
 }

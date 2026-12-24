@@ -1,6 +1,6 @@
 # Mutual TLS on the SBI
 
-TS 33.501 cl. 13.1.0: *"All network functions shall support mutually authenticated TLS and HTTPS"*, with the certificates of TS 33.310. free5GC v4.2.3 can serve the SBI over `https`, but its client checks no server certificate and presents none (F21), its NFs write the secrets of the TLS sessions to a file (F22), its profiles have no FQDN (F24) and its certificates are outside the profile of TS 33.310 (F25). This repository puts every NF, the AAnF, the CCF and the AF on mutual TLS, by name, with a test PKI of the operator and CRLs. Installation: [install.md](install.md), part 13.
+TS 33.501 cl. 13.1.0: *"All network functions shall support mutually authenticated TLS and HTTPS"*, with the certificates of TS 33.310. free5GC v4.2.3 can serve the SBI over `https`, but its client checks no server certificate and presents none (F21), its NFs write the secrets of the TLS sessions to a file (F22), its profiles have no FQDN (F24) and its certificates are outside the profile of TS 33.310 (F25). This repository puts every NF, the AAnF, the CCF and the AF on mutual TLS, by name, with a test PKI of the operator, OCSP stapling and CRLs. Installation: [install.md](install.md), part 13.
 
 ## 1. Names and addresses
 
@@ -16,11 +16,12 @@ Home network domain (TS 23.003 cl. 28.2): `5gc.mnc093.mcc208.3gppnetwork.org`, w
 | NEF | `nef.5gc.mnc093.mcc208.3gppnetwork.org` | 192.168.16.130:8000 |
 | AAnF | `aanf.5gc.mnc093.mcc208.3gppnetwork.org` | 192.168.16.130:8010 |
 | CCF, CAPIF-3/4 | `ccf.5gc.mnc093.mcc208.3gppnetwork.org` | 127.0.0.1:8020 |
+| CCF, CAPIF-5 | the one of CAPIF-3/4 | 192.168.16.130:8021 |
 | CCF, CAPIF-1e | by address | 192.168.16.130:8020 |
 | AF | `af1.akma.example` | client only |
-| CRL service | by address | `http://192.168.16.130:8030` |
+| Revocation service | by address | `http://192.168.16.130:8030` and `ldap://192.168.16.130:8389` |
 
-`free5gc/config/sba-entities.conf` lists them, with the NF type and the NF instance ID of each one, and `/etc/hosts` resolves them. The free5GC host has all thirteen names; the AF host only those of the AAnF and of the NEF.
+`free5gc/config/sba-entities.conf` lists them, with the NF type and the NF instance ID of each one, and `/etc/hosts` resolves them. The free5GC host has all thirteen names; the AF host only those of the AAnF, of the NEF and, for CAPIF-5, of the CCF.
 
 **FQDN required with `https`.** TS 29.510 table 6.1.6.2.2-1 NOTE 1: *"If the NF supports the NF services with "https" URI scheme (i.e use of TLS is mandatory), then the FQDN shall be provided in the NF Profile or the NF Service profile ... and it shall be used to construct the target URI"*. With `sbi.scheme: https`, every NF, the AAnF and the internal server of the CCF (`internal.fqdn`) refuse to start without the FQDN, with the message `sbi.fqdn is required with https (TS 29.510 table 6.1.6.2.2-1 NOTE 1)`. With `http`, nothing changes: the free5GC test bench stays on `http`, by address.
 
@@ -30,7 +31,7 @@ A client sends the SNI and checks the DNS-ID when the URI has a name; with an ad
 
 ## 2. The test PKI
 
-`free5gc/scripts/make-sba-certs.sh <directory> <entities> [all|crl|revoke <name>|check]` makes everything with OpenSSL in `cert/sba/` of free5GC, and the CRL in `cert/crl/`. The key of the CA stays on the free5GC host, without a password: this is a test PKI.
+`free5gc/scripts/make-sba-certs.sh <directory> <entities> [all|crl|revoke <name>|check]` makes everything with OpenSSL in `cert/sba/` of free5GC, and the CRL in `cert/crl/`. A certificate that exists is kept while it fits its profile. The key of the CA stays on the free5GC host, without a password: this is a test PKI.
 
 **CA of the operator.** `sba-ca.pem`: ECDSA P-384, SHA-384, five years; `C=FR, O=5gc.mnc093.mcc208.3gppnetwork.org, CN=SBA test CA`; the CA profile of TS 33.310 cl. 6.1.4a. It is P-384 because *"The security level of the public key used to sign the certificate shall be at least the same as the public keys in the certificate"* (cl. 6.1.1).
 
@@ -45,40 +46,74 @@ A client sends the SNI and checks the DNS-ID when the URI has a name; with an ad
 | `keyUsage` | critical; `digitalSignature` |
 | `extendedKeyUsage` | `clientAuth` and `serverAuth`; the AF, `clientAuth` only |
 | `authorityKeyIdentifier`, `subjectKeyIdentifier` | method (1) of RFC 5280 cl. 4.2.1.2 |
-| `cRLDistributionPoints` | `URI:http://192.168.16.130:8030/sba-ca.crl` |
+| `cRLDistributionPoints` | one point with two names, in this order: `ldap://192.168.16.130:8389/CN=SBA%20test%20CA,O=5gc.mnc093.mcc208.3gppnetwork.org,C=FR?certificateRevocationList;binary` and `http://192.168.16.130:8030/sba-ca.crl` |
+| `authorityInfoAccess` | the OCSP responder, `http://192.168.16.130:8030/ocsp` |
+| TLS feature (RFC 7633) | `status_request`, only on servers |
 | `subjectAltName` | **critical**; `URI:urn:uuid:<nfInstanceId>`; `DNS:<FQDN>`; `IP:<address>`; on servers also `URI:https://<FQDN>:<port>`, the `apiRoot` |
 | `nfTypes` | the NF type, as an `IA5String` (RFC 9310) |
 
 The NF instance ID of each certificate is the fixed `nfInstanceId` of its configuration.
 
-**Token signing certificate of the NRF** (table 6.1.3c.3-2). `nrf-token.pem`: ECDSA P-256 for `ES256`; `extendedKeyUsage` `id-kp-oauthAccessTokenSigning` (RFC 9509); `subjectAltName` with only `URI:urn:uuid:<nfInstanceId of the NRF>`, the `iss` of the tokens; the other extensions as in table 6.1.3c.3-1.
+**Token signing certificate of the NRF** (table 6.1.3c.3-2). `nrf-token.pem`: ECDSA P-256 for `ES256`; `extendedKeyUsage` `id-kp-oauthAccessTokenSigning` (RFC 9509); `subjectAltName` with only `URI:urn:uuid:<nfInstanceId of the NRF>`, the `iss` of the tokens; no OCSP responder and no TLS feature, since it is not a TLS certificate; the other extensions as in table 6.1.3c.3-1.
 
-**Internal server of the CCF.** `ccf-internal.pem`: the server profile of TS 33.310 cl. 6.1.3a (TS 33.122 cl. 6.6), with the name and the address of CAPIF-3/4; no `nfTypes`, since the CCF is not an NF type of TS 29.510.
+**Internal server of the CCF.** `ccf-internal.pem`: the server profile of TS 33.310 cl. 6.1.3a (TS 33.122 cl. 6.6), with the name and the address of CAPIF-3/4; no `nfTypes`, since the CCF is not an NF type of TS 29.510. CAPIF-5 uses it too, and the CCF presents it as the client of its notifications to the NEF.
 
-**Test certificates.** `seed-ausf` and `seed-af`, for the `seed` tool in the roles of the AUSF and of an AF; `af2`, an AF outside the policy of `af1`; `revoked`, revoked in the CRL; `no-crldp`, without a distribution point; `other-ca`, from another CA.
+**API management function.** `capif-mgmt.pem`, the client certificate of CAPIF-5: the same profile, with an NF instance ID, by which the CCF knows it ([capif.md](capif.md)).
 
-**Check.** `make-sba-certs.sh … check` reads each certificate and refuses, with the reason, anything outside its profile: version, serial, Subject, validity, signature, `keyUsage`, `extendedKeyUsage`, key identifiers, distribution point, `subjectAltName`, `nfTypes`, or another critical extension. The answer is `every certificate fits its profile`.
+**OCSP responder.** `sba-ocsp.pem`, delegated by the CA (RFC 6960 cl. 4.2.2.2): ECDSA P-384, as strong as the key of the CA (TS 33.310 cl. 6.1b), one year, `extendedKeyUsage` `id-kp-OCSPSigning`, and `id-pkix-ocsp-nocheck`.
+
+**Test certificates.** `seed-ausf` and `seed-af`, for the `seed` tool in the roles of the AUSF and of an AF; `af2`, an AF outside the policy of `af1`; `revoked`, revoked in the CRL; `revoked-aanf`, with the name of the AAnF, revoked, and without the TLS feature; `no-crldp`, without a distribution point; `other-ca`, from another CA.
+
+**Check.** `make-sba-certs.sh … check` reads each certificate and refuses, with the reason, anything outside its profile: version, serial, Subject, validity, signature, `keyUsage`, `extendedKeyUsage`, key identifiers, distribution point, OCSP responder, TLS feature, `subjectAltName`, `nfTypes`, or another critical extension. The answer is `every certificate fits its profile`.
 
 ## 3. Revocation
+
+TS 33.310 cl. 6.1a: *"CRL retrieval with LDAPv3 [...] shall be supported as the primary method"*. OCSP *"should be supported for certificate revocation verification"* (cl. 6.1.1), and so should OCSP stapling (TS 33.210 cl. 6.2.2 and 6.2.3). This repository does the three, and HTTP next to LDAPv3.
+
+### 3.1 CRLs
 
 - `sba-ca.crl`, the CRL of the CA of the operator: v2, signed with SHA-384, `nextUpdate` one week after `thisUpdate` (TS 33.310 cl. 6.1a). `make-sba-certs.sh … crl` signs it again; `e2e.sh` does it at each run.
 - `ccf-ca.crl`, the CRL of the CA of the CCF, signed by the CCF at start, at each offboarding and before `nextUpdate`.
 
-**CRL service** (`free5gc/crl/`, `run.sh -crl`). It serves `GET` and `HEAD` of `/<name>.crl` from `cert/crl/`, with `Content-Type: application/pkix-crl`, on `192.168.16.130:8030`, over HTTP/1.1 without TLS: TS 33.310 cl. 7.1 says the repository *"shall be accessible without relying on a secure connection"*. It lists no directory and answers 404 to any other path.
+### 3.2 Revocation service
 
-**At each end** of every connection, client and server, after the chain and the validity (package `sbitls` of `openapi/0005`):
+`free5gc/crl/`, started by `run.sh -crl` before the NFs, without TLS: TS 33.310 cl. 7.1 says the repository *"shall be accessible without relying on a secure connection"*.
 
-1. the certificate has to have an `http` distribution point; otherwise it is refused;
-2. the CRL comes from memory, by URI; when it is not there, or after `nextUpdate`, it is downloaded again (2 s at most, 1 MiB at most, no redirection);
-3. the CRL has to be v2, signed by the CA that issued the certificate, with the same issuer and `thisUpdate ≤ now < nextUpdate`;
-4. without a valid CRL after the download, the connection is refused: the check fails closed;
-5. a serial number in the list is refused.
+| URI | What it serves |
+|---|---|
+| `http://192.168.16.130:8030/<ca>.crl` | the CRL, with `GET` and `HEAD`, as `application/pkix-crl` |
+| `http://192.168.16.130:8030/ocsp` | an OCSP responder (RFC 6960), with `POST` and with `GET` |
+| `ldap://192.168.16.130:8389` | a read-only LDAPv3 directory. The entry of each CA has the subject of the CA as its DN, the class `cRLDistributionPoint` and the CRL in `certificateRevocationList;binary` (RFC 4523) |
 
-Go's `crypto/tls` checks no CRL: this code is part of the repository, with its own tests.
+**Configuration** (`config/crlcfg.yaml`): `bindingIPv4`, `port`, `ldapPort` (0 turns the directory off), `directory`, with the CRLs, and `cas`, the CAs of the responder and of the directory, each with `name`, `certificate`, `responder` and `responderKey`. The CRL of a CA is `<directory>/<name>.crl`. The service does not start when a file of `cas` is missing or a responder is not of its CA. It reads a CRL again when the file changes, and keeps the one before when the new one is not valid.
+
+**Responder.** The state comes from the CRL: `good`, or `revoked` with the time and the reason; for a CA that is not in `cas`, `unknown`. Each response is signed on request, in ECDSA with SHA-384, and lasts one hour, never past the `nextUpdate` of the CRL. Without a valid CRL, the answer is `tryLater`. A request may have several certificates, with their identifiers in SHA-256 or SHA-384; SHA-1 gets `unauthorized` (item BB of [3gpp-recommendations.md](3gpp-recommendations.md)). OpenSSL asks in SHA-1 by default: use `-sha256`. A nonce is ignored.
+
+The same program serves the CA of K.2 on the AF host ([ua-profiles.md](ua-profiles.md)).
+
+### 3.3 Stapling
+
+Each process asks the responder of its own certificate for the OCSP response at start, 2 s at most, and again at half of its validity, or every minute while it fails. Every server staples it, in TLS 1.3 and 1.2, and every client in TLS 1.3. Without a response, the process goes on without stapling, with a warning in the log.
+
+### 3.4 Check of the peer
+
+At each end of every connection, client and server, after the chain and the validity (package `sbitls` of `openapi/0005` and `0012` to `0014`):
+
+1. the certificate has to have a distribution point with an `ldap://` or `http://` name; otherwise it is refused;
+2. a stapled response has to be about this certificate, signed by its CA or by a responder the CA delegated, and within its validity, with 5 minutes of tolerance. `good` accepts the peer and `revoked` refuses it; `unknown`, or a response that is not valid, leaves the decision to the CRL;
+3. a server with the TLS feature `status_request` and without a valid `good` response is refused, whatever the CRL says (RFC 7633 cl. 4.3.3);
+4. the CRL comes from memory. When it is not there, or after `nextUpdate`, it comes from the names of the distribution point in their order, the directory and then HTTP, with 2 s and 1 MiB at most for each one, without redirection;
+5. the CRL has to be v2, signed by the CA that issued the certificate, with the same issuer and `thisUpdate ≤ now < nextUpdate`;
+6. without a valid CRL, the connection is refused: the check fails closed;
+7. a serial number in the list is refused.
+
+For an API invoker, the NEF looks at the CRL even after a `good` response, with a CRL of at most `invokerCrlMaxAge`, 5 s in the example: the response lasts one hour, and an invoker that left has to be refused at once (TS 33.122 cl. 6.8).
+
+Go's `crypto/tls` carries the stapled responses but checks neither them nor the CRL: this code is part of the repository, with its own tests, against `golang.org/x/crypto/ocsp`, OpenSSL and the OpenLDAP tools.
 
 ## 4. TLS profile
 
-TS 33.210 cl. 6.2: TLS 1.3 and 1.2, and in TLS 1.2 only ECDHE with AEAD, with the suites that RFC 9113 cl. 9.2.2 requires. HTTP/2 is negotiated with ALPN. No OCSP stapling. `util/0001` removes the key log of free5GC: no NF, AAnF or CCF writes the secrets of the TLS sessions to a file (F22).
+TS 33.210 cl. 6.2: TLS 1.3 and 1.2, and in TLS 1.2 only ECDHE with AEAD, with the suites that RFC 9113 cl. 9.2.2 requires. HTTP/2 is negotiated with ALPN. OCSP stapling as in section 3.3. `util/0001` removes the key log of free5GC: no NF, AAnF or CCF writes the secrets of the TLS sessions to a file (F22).
 
 ## 5. Access tokens of the NRF
 
@@ -141,9 +176,15 @@ On CAPIF-2e the NEF binds the token of the CCF to the client certificate of the 
 
 ## 7. Logs
 
-- From the CRL service, `Start CRL service (http, listen on 192.168.16.130:8030)`.
+- From the revocation service:
+  - at start, `CRL of <ca> loaded: <n> revoked, next update <time>`, `OCSP responder at /ocsp for sba-ca, ccf-ca`, `LDAP directory (ldap, listen on 192.168.16.130:8389) for sba-ca, ccf-ca` and `Start CRL service (http, listen on 192.168.16.130:8030)`;
+  - for each request, `OCSP request from <address> by <GET or POST>: <ca> serial <n> <state>` and `LDAP search from <address>: base "<dn>", scope <scope>, <n> entries`.
+- From each end of a connection:
+  - `OCSP response for <subject> (serial <n>): <state>, next update <time>`, for its own certificate;
+  - `TLS peer <subject>: OCSP <state>`, for the response of the peer;
+  - `CRL of <issuer> fetched from <URI>`, and a warning for each name that failed.
 - From the NFs, the URIs with names, such as `AAnF for Routing Indicator 0000: https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010 (discovered at the NRF)`.
-- A client with a revoked certificate is refused in the handshake, and the server logs the reason.
+- A peer with a revoked certificate is refused in the handshake, and the other end logs the reason: `certificate <n> revoked by OCSP response (…)`, `certificate <n> revoked`, from the CRL, or `no good OCSP response from a server with the TLS feature status_request`.
 - No log shows a private key, a token or a TLS secret.
 
 ## 8. Limitations
@@ -151,7 +192,8 @@ On CAPIF-2e the NEF binds the token of the CCF to the client certificate of the 
 - The web console of free5GC does not talk to the NRF over mutual TLS.
 - The free5GC test bench stays on `http`.
 - `apiPrefix` carries the whole URI, against TS 29.501 cl. 4.4.1 (F24).
-- CRL over HTTP only, without LDAP; no OCSP or OCSP stapling.
+- The directory has only the entries of its CAs, without TLS or users, and the readers follow no LDAP referral.
+- `make-capif-certs.sh` writes ports 8389 and 8030 in the certificates of the CCF. To change them, change that script, `sba-entities.conf`, `ccfcfg.yaml` and `crlcfg.yaml` together.
 - No automatic enrolment of certificates (TS 33.310 cl. 10.2 and 10.3): they come from the script, and the key of the CA stays on the free5GC host.
 - The CHF has other TLS servers that are not SBI (CGF and ABMF), with the certificates of free5GC: they stay as they are.
 - The metrics servers of the NFs stay on `http`.

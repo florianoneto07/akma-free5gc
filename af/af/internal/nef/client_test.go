@@ -103,6 +103,25 @@ func TestApplicationKey(t *testing.T) {
 	}
 }
 
+// The GPSI (external ID) that the NEF gives by local policy (TS 33.535
+// cl. 6.3 step 5; TS 29.522 table 5.14.5.3.3-1).
+func TestApplicationKeyGpsi(t *testing.T) {
+	kaf := kdf.Key{1, 2, 3}
+	exp := time.Date(2026, 10, 19, 20, 0, 0, 0, time.UTC)
+	var got request
+	root := fakeNef(t, &got, func(w http.ResponseWriter) {
+		writeJSON(w, http.StatusOK, "application/json",
+			models.AkmaAfKeyData{Kaf: codec.HexKey(kaf), Expiry: &exp, Gpsi: "extid-ue1@akma.example"})
+	})
+	k, err := newClient(t, root, false, &staticTokens{}).ApplicationKey(context.Background(), testAfID, testAKid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.Gpsi != "extid-ue1@akma.example" || k.Supi != "" || k.KAf != kaf {
+		t.Errorf("key %+v", k)
+	}
+}
+
 func TestApplicationKeyErrors(t *testing.T) {
 	for name, tc := range map[string]struct {
 		handler func(w http.ResponseWriter)

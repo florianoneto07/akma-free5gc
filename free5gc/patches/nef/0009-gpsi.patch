@@ -1,0 +1,606 @@
+diff --git a/internal/context/akma.go b/internal/context/akma.go
+index cd0228f..ca963f8 100644
+--- a/internal/context/akma.go
++++ b/internal/context/akma.go
+@@ -14,14 +14,17 @@ import (
+ // request K_AF, including the verification of the AF_ID (3GPP TS 33.535
+ // clause 6.3 step 2). Each AF_ID is bound to the source addresses of the AF,
+ // so that an AF cannot request the K_AF of another AF_ID. With CAPIF, the
+-// list of AF_IDs counts, and not the addresses.
++// list of AF_IDs counts, and not the addresses. The policy also says to
++// which AFs the NEF gives the GPSI (external ID) of the UE (clause 6.3
++// step 5).
+ type AkmaAfPolicy struct {
+ 	sources map[string]map[netip.Addr]struct{}
++	gpsi    map[string]bool
+ }
+ 
+ // NewAkmaAfPolicy builds the policy from the configuration.
+ func NewAkmaAfPolicy(afs []factory.AkmaAuthorizedAf) (*AkmaAfPolicy, error) {
+-	p := &AkmaAfPolicy{sources: make(map[string]map[netip.Addr]struct{})}
++	p := &AkmaAfPolicy{sources: make(map[string]map[netip.Addr]struct{}), gpsi: make(map[string]bool)}
+ 	for i, af := range afs {
+ 		id, err := afid.Parse(af.AfId)
+ 		if err != nil {
+@@ -32,6 +35,9 @@ func NewAkmaAfPolicy(afs []factory.AkmaAuthorizedAf) (*AkmaAfPolicy, error) {
+ 			set = make(map[netip.Addr]struct{})
+ 			p.sources[id.Transport()] = set
+ 		}
++		if af.Gpsi {
++			p.gpsi[id.Transport()] = true
++		}
+ 		for j, s := range af.SourceAddresses {
+ 			addr, err := netip.ParseAddr(strings.TrimSpace(s))
+ 			if err != nil {
+@@ -80,3 +86,9 @@ func (p *AkmaAfPolicy) Authorize(id afid.AfID, remote netip.Addr) bool {
+ 	_, ok = set[remote.Unmap()]
+ 	return ok
+ }
++
++// Gpsi reports whether the NEF gives the GPSI (external ID) of the UE to the
++// AF with id (3GPP TS 33.535 clause 6.3 step 5).
++func (p *AkmaAfPolicy) Gpsi(id afid.AfID) bool {
++	return p.gpsi[id.Transport()]
++}
+diff --git a/internal/context/akma_test.go b/internal/context/akma_test.go
+new file mode 100644
+index 0000000..3c606db
+--- /dev/null
++++ b/internal/context/akma_test.go
+@@ -0,0 +1,48 @@
++package context
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"gopkg.in/yaml.v2"
++
++	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
++	"github.com/free5gc/nef/pkg/factory"
++)
++
++// The GPSI policy of each AF_ID (3GPP TS 33.535 clause 6.3 step 5), from the
++// configuration: an AF_ID may be in several entries.
++func TestAkmaAfPolicyGpsi(t *testing.T) {
++	var akma factory.Akma
++	require.NoError(t, yaml.Unmarshal([]byte(`
++authorizedAfs:
++  - afId: af3.akma.example.FF00000001
++    sourceAddresses: [192.0.2.10]
++    gpsi: true
++  - afId: af4.akma.example.FF00000001
++    sourceAddresses: [192.0.2.11]
++  - afId: af4.akma.example.FF00000001
++    sourceAddresses: [192.0.2.12]
++    gpsi: true
++  - afId: af5.akma.example.FF00000001
++    sourceAddresses: [192.0.2.13]
++`), &akma))
++	p, err := NewAkmaAfPolicy(akma.AuthorizedAfs)
++	require.NoError(t, err)
++
++	for id, want := range map[string]bool{
++		"af3.akma.example.FF00000001": true,
++		"af4.akma.example.FF00000001": true,
++		"af5.akma.example.FF00000001": false,
++		"af6.akma.example.FF00000001": false,
++	} {
++		af, err := afid.Parse(id)
++		require.NoError(t, err)
++		require.Equal(t, want, p.Gpsi(af), id)
++	}
++	af, err := afid.Parse("af4.akma.example.FF00000001")
++	require.NoError(t, err)
++	require.True(t, p.Authorize(af, netip.MustParseAddr("192.0.2.11")))
++	require.True(t, p.Authorize(af, netip.MustParseAddr("192.0.2.12")))
++}
+diff --git a/internal/sbi/consumer/consumer.go b/internal/sbi/consumer/consumer.go
+index 4295339..2ae1198 100644
+--- a/internal/sbi/consumer/consumer.go
++++ b/internal/sbi/consumer/consumer.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/free5gc/openapi/nrf/NFDiscovery"
+ 	"github.com/free5gc/openapi/nrf/NFManagement"
+ 	"github.com/free5gc/openapi/pcf/PolicyAuthorization"
++	Nudm_SDM "github.com/free5gc/openapi/udm/SubscriberDataManagement"
+ 	"github.com/free5gc/openapi/udr/DataRepository"
+ )
+ 
+@@ -25,6 +26,7 @@ type Consumer struct {
+ 	*npcfService
+ 	*nudrService
+ 	*naanfService
++	*nudmService
+ 	*ccfService
+ }
+ 
+@@ -55,6 +57,11 @@ func NewConsumer(nef nef) (*Consumer, error) {
+ 		found:    make(map[string]Aanf),
+ 	}
+ 
++	c.nudmService = &nudmService{
++		consumer: c,
++		clients:  make(map[string]*Nudm_SDM.APIClient),
++	}
++
+ 	c.ccfService = &ccfService{
+ 		consumer:        c,
+ 		publishClients:  make(map[string]*PublishService.APIClient),
+diff --git a/internal/sbi/consumer/udm_service.go b/internal/sbi/consumer/udm_service.go
+new file mode 100644
+index 0000000..abddf9c
+--- /dev/null
++++ b/internal/sbi/consumer/udm_service.go
+@@ -0,0 +1,161 @@
++package consumer
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/free5gc/nef/internal/logger"
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/openapi/nrf/NFDiscovery"
++	Nudm_SDM "github.com/free5gc/openapi/udm/SubscriberDataManagement"
++	sbi_metrics "github.com/free5gc/util/metrics/sbi"
++)
++
++// ErrNoExternalId tells that the UDM gave no External Identifier for the UE
++// and the AF: the GPSI is then left out of the answer to the AF, which
++// 3GPP TS 29.522 clause 4.4.23.2 makes optional.
++var ErrNoExternalId = errors.New("no External Identifier")
++
++// nudmService is the client of Nudm_SDM for the identifier translation of the
++// AKMA API (3GPP TS 33.535 clause 6.3 step 5; TS 29.503 clause 5.2.2.2.10).
++type nudmService struct {
++	consumer *Consumer
++
++	mu      sync.RWMutex
++	clients map[string]*Nudm_SDM.APIClient
++	// found keeps the UDM found at the NRF during the validity period of the
++	// search result (TS 29.510 cl. 5.3.2.2.1).
++	found Udm
++}
++
++// Udm is a UDM found at the NRF: its apiRoot, its NF instance ID and until
++// when the result of the search is valid.
++type Udm struct {
++	Uri     string
++	NfId    string
++	expires time.Time
++}
++
++// getClient returns the client of the UDM. Its requests carry the User-Agent
++// with the NF type and the 3gpp-Sbi-NF-Peer-Info header (TS 29.500
++// table 5.2.2.2-1 and cl. 5.2.3.2.21).
++func (s *nudmService) getClient(udm Udm) *Nudm_SDM.APIClient {
++	key := udm.Uri + " " + udm.NfId
++	s.mu.RLock()
++	client, ok := s.clients[key]
++	s.mu.RUnlock()
++	if ok {
++		return client
++	}
++	self := s.consumer.Context().NfInstID()
++	cfg := Nudm_SDM.NewConfiguration()
++	cfg.SetBasePath(udm.Uri)
++	cfg.SetMetrics(sbi_metrics.SbiMetricHook)
++	cfg.SetHTTPClient(http.DefaultClient)
++	cfg.SetUserAgent(openapi.NfAgent(models.NrfNfManagementNfType_NEF, self))
++	if info := openapi.NfPeerInfo(self, udm.NfId); info != "" {
++		cfg.AddDefaultHeader(openapi.HeaderNfPeerInfo, info)
++	}
++	client = Nudm_SDM.NewAPIClient(cfg)
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.clients[key] = client
++	return client
++}
++
++// udm finds at the NRF a UDM that offers Nudm_SDM, and reuses the result
++// while it is valid (TS 29.510 cl. 5.3.2.2.1).
++func (s *nudmService) udm() (Udm, error) {
++	s.mu.RLock()
++	found := s.found
++	s.mu.RUnlock()
++	if found.Uri != "" && time.Now().Before(found.expires) {
++		return found, nil
++	}
++	param := &NFDiscovery.SearchNFInstancesRequest{
++		ServiceNames: []models.ServiceName{models.ServiceName_NUDM_SDM},
++	}
++	profile, uri, validity, err := s.consumer.SearchNFInstancesValidity(s.consumer.Config().NrfUri(),
++		models.ServiceName_NUDM_SDM, models.NrfNfManagementNfType_UDM, models.NrfNfManagementNfType_NEF, param)
++	if err != nil {
++		return Udm{}, fmt.Errorf("UDM discovery: %w", err)
++	}
++	found = Udm{Uri: uri, NfId: profile.NfInstanceId, expires: time.Now().Add(time.Duration(validity) * time.Second)}
++	s.mu.Lock()
++	s.found = found
++	s.mu.Unlock()
++	logger.AkmaLog.Infof("UDM for the identifier translation: %s (discovered at the NRF)", uri)
++	return found, nil
++}
++
++func (s *nudmService) forgetUdm() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.found = Udm{}
++}
++
++// ExternalIdOf asks the UDM for the GPSI of supi as an External Identifier,
++// for the AF with afId (TS 29.503 cl. 5.2.2.2.10 and table 6.1.3.12.3.1-1:
++// "af-id" and "requested-gpsi-type"). It returns ErrNoExternalId when the UDM
++// has none for that AF: an answer without "gpsi" or with another type of
++// GPSI, 404, or 403 AF_NOT_ALLOWED. Other answers and transport errors are
++// failures.
++func (s *nudmService) ExternalIdOf(ctx context.Context, supi, afId string) (string, error) {
++	udm, err := s.udm()
++	if err != nil {
++		return "", err
++	}
++	tokenCtx, pd, err := s.consumer.Context().GetTokenCtx(models.ServiceName_NUDM_SDM, models.NrfNfManagementNfType_UDM)
++	if err != nil {
++		return "", fmt.Errorf("access token for nudm-sdm: %w", err)
++	}
++	if pd != nil {
++		return "", fmt.Errorf("access token for nudm-sdm: %d %s", pd.Status, pd.Cause)
++	}
++	if tok := tokenCtx.Value(openapi.ContextOAuth2); tok != nil {
++		ctx = context.WithValue(ctx, openapi.ContextOAuth2, tok)
++	}
++
++	gpsiType := models.GpsiType_EXT_ID
++	req := &Nudm_SDM.GetSupiOrGpsiRequest{}
++	req.SetUeId(supi)
++	req.SetAfId(afId)
++	req.SetRequestedGpsiType(gpsiType)
++	rsp, err := s.getClient(udm).GPSIToSUPITranslationOrSUPIToGPSITranslationApi.GetSupiOrGpsi(ctx, req)
++	if err != nil {
++		var apiErr openapi.GenericOpenAPIError
++		if !errors.As(err, &apiErr) {
++			// No answer from the UDM found: the next request
++			// searches again.
++			s.forgetUdm()
++			return "", fmt.Errorf("Nudm_SDM at %s: %w", udm.Uri, err)
++		}
++		cause := ""
++		if v, ok := apiErr.Model().(Nudm_SDM.GetSupiOrGpsiError); ok {
++			cause = v.ProblemDetails.Cause
++		}
++		switch {
++		case apiErr.ErrorStatus == http.StatusNotFound:
++			return "", fmt.Errorf("%w: 404 %s from the UDM", ErrNoExternalId, cause)
++		case apiErr.ErrorStatus == http.StatusForbidden && cause == "AF_NOT_ALLOWED":
++			return "", fmt.Errorf("%w: 403 AF_NOT_ALLOWED from the UDM", ErrNoExternalId)
++		default:
++			return "", fmt.Errorf("Nudm_SDM at %s: %d %s: %w", udm.Uri, apiErr.ErrorStatus, cause, err)
++		}
++	}
++	gpsi := rsp.IdTranslationResult.Gpsi
++	switch {
++	case gpsi == "":
++		return "", fmt.Errorf("%w: no GPSI from the UDM", ErrNoExternalId)
++	case !strings.HasPrefix(gpsi, "extid-"):
++		return "", fmt.Errorf("%w: the UDM gave a GPSI of another type", ErrNoExternalId)
++	}
++	return gpsi, nil
++}
+diff --git a/internal/sbi/processor/akma.go b/internal/sbi/processor/akma.go
+index 422a3b6..b5d1b45 100644
+--- a/internal/sbi/processor/akma.go
++++ b/internal/sbi/processor/akma.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
+ 	"github.com/florianoneto07/akma-free5gc/shared/akma/akid"
+ 	"github.com/free5gc/nef/internal/logger"
++	"github.com/free5gc/nef/internal/sbi/consumer"
+ 	"github.com/free5gc/openapi"
+ 	Naanf_AKMA "github.com/free5gc/openapi/aanf/AKMA"
+ 	"github.com/free5gc/openapi/models"
+@@ -105,17 +106,66 @@ func (p *Processor) RetrieveAkmaApplicationKey(c *gin.Context, req *models.AkmaA
+ 	}
+ 
+ 	// TS 33.535 clause 6.3 step 5: "The NEF shall not send the SUPI to the
+-	// AF". The GPSI is optional and not provided.
++	// AF". "Based on local policy, the NEF uses the
++	// Nudm_SubscriberDataManagement service ... to translate SUPI to GPSI
++	// (external ID)"; "If UE Id not needed indication is received in the
++	// incoming request, the NEF shall not provide the GPSI (external ID) to
++	// AF" (also TS 29.522 table 5.14.5.3.3-1, NOTE 3).
+ 	data := rsp.AkmaAfKeyData
+ 	out := models.AkmaAfKeyData{Kaf: data.Kaf, Expiry: data.Expiry}
++	if !req.AnonInd && p.Context().AkmaAfs.Gpsi(af) {
++		gpsi, pd := p.externalIdOf(c, data.Supi, af, req.AKId)
++		if pd != nil {
++			WriteAkmaProblem(c, pd)
++			return
++		}
++		out.Gpsi = gpsi
++	}
+ 	expiry := ""
+ 	if data.Expiry != nil {
+ 		expiry = data.Expiry.UTC().Format(time.RFC3339)
+ 	}
+-	logger.AkmaLog.Infof("K_AF for A-KID %s relayed to AF_ID %s, expires %s", req.AKId, af.Transport(), expiry)
++	withGpsi := ""
++	if out.Gpsi != "" {
++		withGpsi = ", with the GPSI " + out.Gpsi
++	}
++	logger.AkmaLog.Infof("K_AF for A-KID %s relayed to AF_ID %s, expires %s%s", req.AKId, af.Transport(), expiry,
++		withGpsi)
+ 	c.JSON(http.StatusOK, out)
+ }
+ 
++// externalIdOf translates the SUPI that the AAnF gave into the GPSI
++// (external ID) of the UE for the AF with af (TS 33.535 clause 6.3 step 5),
++// with Nudm_SDM (TS 29.503 clause 5.2.2.2.10; "af-id" with the AF_ID and
++// "requested-gpsi-type" EXT_ID). Without an External Identifier, the answer
++// goes without "gpsi", which TS 29.522 clause 4.4.23.2 makes optional. A
++// failure of the UDM is answered as one of the AAnF: a refusal with
++// SYSTEM_FAILURE, and an error or no answer with 503.
++func (p *Processor) externalIdOf(c *gin.Context, supi string, af afid.AfID, aKId string) (
++	string, *models.ProblemDetails,
++) {
++	if supi == "" {
++		logger.AkmaLog.Warnf("No SUPI from the AAnF for A-KID %s: no GPSI for AF_ID %s", aKId, af.Transport())
++		return "", nil
++	}
++	gpsi, err := p.Consumer().ExternalIdOf(c.Request.Context(), supi, af.Transport())
++	switch {
++	case err == nil:
++		logger.AkmaLog.Infof("GPSI %s of A-KID %s for AF_ID %s (identifier translation at the UDM)", gpsi, aKId,
++			af.Transport())
++		return gpsi, nil
++	case errors.Is(err, consumer.ErrNoExternalId):
++		logger.AkmaLog.Infof("No GPSI (external ID) of A-KID %s for AF_ID %s: %v", aKId, af.Transport(), err)
++		return "", nil
++	}
++	logger.AkmaLog.Warnf("Identifier translation for A-KID %s and AF_ID %s failed: %v", aKId, af.Transport(), err)
++	var apiErr openapi.GenericOpenAPIError
++	if errors.As(err, &apiErr) && apiErr.ErrorStatus >= 400 && apiErr.ErrorStatus < 500 {
++		return "", openapi.ProblemDetailsSystemFailure("identifier translation refused by the UDM")
++	}
++	return "", serviceUnavailable("UDM not available")
++}
++
+ // relayAanfError answers the AF after an error of the AAnF
+ // (3GPP TS 29.522 clause 4.4.23.2): K_AKMA_NOT_PRESENT is relayed; for the
+ // other errors the clause asks only for "a proper error status code".
+diff --git a/internal/sbi/processor/akma_test.go b/internal/sbi/processor/akma_test.go
+index 416ebb9..ca9f96a 100644
+--- a/internal/sbi/processor/akma_test.go
++++ b/internal/sbi/processor/akma_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/netip"
++	"regexp"
+ 	"strings"
+ 	"testing"
+ 
+@@ -313,3 +314,197 @@ func TestAkmaAanfHeaders(t *testing.T) {
+ 	w := akmaRetrieve(models.AkmaAfKeyRequest{AfId: akmaAfId, AKId: aKId}, akmaAfAddr)
+ 	require.Equal(t, http.StatusOK, w.Code)
+ }
++
++const (
++	akmaUdmUri = "http://127.0.0.3:8000"
++	akmaExtId  = "extid-ue1@akma.example"
++)
++
++func setAkmaGpsiPolicy(t *testing.T, gpsi bool) {
++	t.Helper()
++	policy, err := nef_context.NewAkmaAfPolicy([]factory.AkmaAuthorizedAf{
++		{AfId: akmaAfId, SourceAddresses: []string{akmaAfAddr}, Gpsi: gpsi},
++	})
++	require.NoError(t, err)
++	nefApp.Context().AkmaAfs = policy
++}
++
++// initNRFDiscUDMStub answers the discovery of a UDM with Nudm_SDM
++// (3GPP TS 29.510 table 6.2.3.2.3.1-1).
++func initNRFDiscUDMStub(validity int32) {
++	initNRFDiscUDMStubFor("udm-unit-testing", validity)
++}
++
++func initNRFDiscUDMStubFor(udmId string, validity int32) {
++	gock.New("http://127.0.0.10:8000/nnrf-disc/v1").
++		Get("/nf-instances").
++		MatchParam("target-nf-type", "^UDM$").
++		MatchParam("requester-nf-type", "^NEF$").
++		MatchParam("service-names", "^nudm-sdm$").
++		Reply(http.StatusOK).
++		JSON(models.SearchResult{ValidityPeriod: validity, NfInstances: []models.NrfNfDiscoveryNfProfile{{
++			NfInstanceId: udmId,
++			NfType:       "UDM",
++			NfStatus:     "REGISTERED",
++			NfServices: []models.NrfNfDiscoveryNfService{{
++				ServiceInstanceId: "nudm-sdm",
++				ServiceName:       "nudm-sdm",
++				Versions:          []models.NfServiceVersion{{ApiVersionInUri: "v2", ApiFullVersion: "2.2.4"}},
++				Scheme:            "http",
++				NfServiceStatus:   "REGISTERED",
++				IpEndPoints:       []models.IpEndPoint{{Ipv4Address: "127.0.0.3", Transport: "TCP", Port: 8000}},
++			}},
++		}}})
++}
++
++// initUDMIdTranslationStub answers the identifier translation that the NEF
++// must send: the SUPI from the AAnF, the AF_ID in "af-id" and EXT_ID in
++// "requested-gpsi-type" (3GPP TS 29.503 table 6.1.3.12.3.1-1).
++func initUDMIdTranslationStub(status int, body string) {
++	rsp := gock.New(akmaUdmUri+"/nudm-sdm/v2").
++		Get("/"+akmaSupi+"/id-translation-result").
++		MatchParam("af-id", "^"+regexp.QuoteMeta(akmaAfId)+"$").
++		MatchParam("requested-gpsi-type", "^EXT_ID$").
++		Reply(status)
++	switch {
++	case status == http.StatusOK:
++		rsp.SetHeader("Content-Type", "application/json").BodyString(body)
++	case body != "":
++		rsp.SetHeader("Content-Type", "application/problem+json").BodyString(body)
++	}
++}
++
++// The GPSI (external ID) of the UE through the NEF (3GPP TS 33.535 clause
++// 6.3 step 5; TS 29.522 clause 4.4.23.2 and table 5.14.5.3.3-1).
++func TestAkmaGpsi(t *testing.T) {
++	const aanfOK = `{"kaf":"` + akmaKaf + `","expiry":"2026-10-19T20:00:00Z","supi":"` + akmaSupi + `"}`
++	retrieve := func(t *testing.T, anonymous bool) (*httptest.ResponseRecorder, map[string]any) {
++		t.Helper()
++		w := akmaRetrieve(models.AkmaAfKeyRequest{AfId: akmaAfId, AKId: akmaAKId, AnonInd: anonymous}, akmaAfAddr)
++		var rsp map[string]any
++		if w.Code == http.StatusOK {
++			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rsp))
++			require.NotContains(t, rsp, "supi")
++		}
++		return w, rsp
++	}
++
++	t.Run("the External Identifier to the AF of the policy", func(t *testing.T) {
++		setAkmaGpsiPolicy(t, true)
++		initNRFDiscAANFStub(true)
++		initAANFRetrieveStub(http.StatusOK, aanfOK)
++		initNRFDiscUDMStub(0)
++		initUDMIdTranslationStub(http.StatusOK, `{"supi":"`+akmaSupi+`","gpsi":"`+akmaExtId+`"}`)
++		w, rsp := retrieve(t, false)
++		require.Equal(t, http.StatusOK, w.Code)
++		require.Equal(t, akmaExtId, rsp["gpsi"])
++		require.Equal(t, akmaKaf, rsp["kaf"])
++	})
++
++	// Without a stub of the UDM, a request to it would fail and the answer
++	// would be 503.
++	t.Run("UE Id not needed: no GPSI and no request to the UDM", func(t *testing.T) {
++		setAkmaGpsiPolicy(t, true)
++		initNRFDiscAANFStub(true)
++		initAANFRetrieveStub(http.StatusOK, aanfOK)
++		w, rsp := retrieve(t, true)
++		require.Equal(t, http.StatusOK, w.Code)
++		require.NotContains(t, rsp, "gpsi")
++	})
++
++	t.Run("an AF outside the policy: no request to the UDM", func(t *testing.T) {
++		setAkmaGpsiPolicy(t, false)
++		initNRFDiscAANFStub(true)
++		initAANFRetrieveStub(http.StatusOK, aanfOK)
++		w, rsp := retrieve(t, false)
++		require.Equal(t, http.StatusOK, w.Code)
++		require.NotContains(t, rsp, "gpsi")
++	})
++
++	t.Run("no SUPI from the AAnF: no request to the UDM", func(t *testing.T) {
++		setAkmaGpsiPolicy(t, true)
++		initNRFDiscAANFStub(true)
++		initAANFRetrieveStub(http.StatusOK, `{"kaf":"`+akmaKaf+`","expiry":"2026-10-19T20:00:00Z"}`)
++		w, rsp := retrieve(t, false)
++		require.Equal(t, http.StatusOK, w.Code)
++		require.NotContains(t, rsp, "gpsi")
++	})
++
++	noGpsi := []struct {
++		name   string
++		status int
++		body   string
++	}{
++		{"an MSISDN only", http.StatusOK, `{"supi":"` + akmaSupi + `","gpsi":"msisdn-5511999990001"}`},
++		{"no GPSI", http.StatusOK, `{"supi":"` + akmaSupi + `"}`},
++		{"no identity data", http.StatusNotFound, `{"status":404,"cause":"DATA_NOT_FOUND"}`},
++		{"AF_NOT_ALLOWED", http.StatusForbidden, `{"status":403,"cause":"AF_NOT_ALLOWED"}`},
++	}
++	for _, tc := range noGpsi {
++		t.Run("without an External Identifier: "+tc.name, func(t *testing.T) {
++			setAkmaGpsiPolicy(t, true)
++			initNRFDiscAANFStub(true)
++			initAANFRetrieveStub(http.StatusOK, aanfOK)
++			initNRFDiscUDMStub(0)
++			initUDMIdTranslationStub(tc.status, tc.body)
++			w, rsp := retrieve(t, false)
++			require.Equal(t, http.StatusOK, w.Code)
++			require.NotContains(t, rsp, "gpsi")
++		})
++	}
++
++	failures := []struct {
++		name      string
++		status    int
++		body      string
++		wantCode  int
++		wantCause string
++	}{
++		{"the UDM unavailable", http.StatusServiceUnavailable, "", http.StatusServiceUnavailable, ""},
++		{"a refusal of the UDM", http.StatusBadRequest, `{"status":400,"cause":"OPTIONAL_QUERY_PARAM_INCORRECT"}`,
++			http.StatusInternalServerError, "SYSTEM_FAILURE"},
++	}
++	for _, tc := range failures {
++		t.Run(tc.name, func(t *testing.T) {
++			setAkmaGpsiPolicy(t, true)
++			initNRFDiscAANFStub(true)
++			initAANFRetrieveStub(http.StatusOK, aanfOK)
++			initNRFDiscUDMStub(0)
++			initUDMIdTranslationStub(tc.status, tc.body)
++			w, _ := retrieve(t, false)
++			require.Equal(t, tc.wantCode, w.Code)
++			require.Equal(t, tc.wantCause, akmaProblem(t, w).Cause)
++		})
++	}
++}
++
++// The requests to the UDM carry the User-Agent with the NF type and the
++// 3gpp-Sbi-NF-Peer-Info header (TS 29.500 table 5.2.2.2-1, clause
++// 5.2.3.2.21), and the UDM found at the NRF is reused during the validity
++// period of the search (TS 29.510 clause 5.3.2.2.1): one search for two
++// requests. Last of the file: the search result stays valid.
++func TestAkmaGpsiUdmReuseAndHeaders(t *testing.T) {
++	setAkmaGpsiPolicy(t, true)
++	const self = "8e73ad07-906c-4952-93ac-cd32bbb076ed"
++	saved := nefApp.Context().NfInstID()
++	nefApp.Context().SetNfInstID(self)
++	t.Cleanup(func() { nefApp.Context().SetNfInstID(saved) })
++
++	// Another UDM instance, for a client made with this NF instance ID.
++	initNRFDiscUDMStubFor("udm-headers-testing", 100)
++	for range 2 {
++		initNRFDiscAANFStub(true)
++		initAANFRetrieveStub(http.StatusOK,
++			`{"kaf":"`+akmaKaf+`","expiry":"2026-10-19T20:00:00Z","supi":"`+akmaSupi+`"}`)
++		gock.New(akmaUdmUri+"/nudm-sdm/v2").
++			Get("/"+akmaSupi+"/id-translation-result").
++			MatchHeader("User-Agent", "^NEF-"+self+"$").
++			MatchHeader("3gpp-Sbi-NF-Peer-Info", "^srcinst="+self+"; dstinst=udm-headers-testing$").
++			Reply(http.StatusOK).
++			SetHeader("Content-Type", "application/json").
++			BodyString(`{"supi":"` + akmaSupi + `","gpsi":"` + akmaExtId + `"}`)
++		w := akmaRetrieve(models.AkmaAfKeyRequest{AfId: akmaAfId, AKId: akmaAKId}, akmaAfAddr)
++		require.Equal(t, http.StatusOK, w.Code, "the second request has no search to answer it")
++		require.Contains(t, w.Body.String(), akmaExtId)
++	}
++}
+diff --git a/pkg/factory/config.go b/pkg/factory/config.go
+index acf170f..0468e5c 100644
+--- a/pkg/factory/config.go
++++ b/pkg/factory/config.go
+@@ -116,9 +116,13 @@ type Akma struct {
+ // AkmaAuthorizedAf binds an AF_ID to the source addresses of the AF, so that
+ // an AF cannot request the K_AF of another AF_ID. With CAPIF, the certificate
+ // and the access token say who the AF is, and the addresses are optional.
++// Gpsi is the local policy of 3GPP TS 33.535 clause 6.3 step 5: the NEF
++// translates the SUPI into the GPSI (external ID) of the UE with the UDM and
++// gives it to the AF, unless the AF sent the UE Id not needed indication.
+ type AkmaAuthorizedAf struct {
+ 	AfId            string   `yaml:"afId" valid:"required"`
+ 	SourceAddresses []string `yaml:"sourceAddresses,omitempty" valid:"optional"`
++	Gpsi            bool     `yaml:"gpsi,omitempty" valid:"optional"`
+ }
+ 
+ func (a *Akma) validate(capif bool) error {

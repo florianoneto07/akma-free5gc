@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
+	"github.com/free5gc/openapi/sbitls"
 )
 
 const (
@@ -31,6 +33,14 @@ const (
 	// CcfDefaultInvokerCertLifetime is used when ca.invokerCertLifetime is not
 	// configured.
 	CcfDefaultInvokerCertLifetime = 365 * 24 * time.Hour
+	// CcfDefaultNotificationTimeout and CcfDefaultNotificationRetries are used
+	// when notifications is not configured.
+	CcfDefaultNotificationTimeout = 2 * time.Second
+	CcfDefaultNotificationRetries = 2
+	// CcfDefaultLogRetention and CcfDefaultLogMaxEntries are used when logs
+	// is not configured.
+	CcfDefaultLogRetention  = 24 * time.Hour
+	CcfDefaultLogMaxEntries = 10000
 )
 
 type Config struct {
@@ -65,6 +75,10 @@ type Configuration struct {
 	// Internal is the interface of the API provider functions, CAPIF-3/4
 	// (TS 23.222 cl. 6.4.6, 6.4.7), with mutual TLS (TS 33.122 cl. 6.6).
 	Internal *Internal `yaml:"internal" valid:"required"`
+	// Capif5 is the interface of the API management functions, CAPIF-5
+	// (TS 23.222 cl. 6.4.8), with the certificate and the mutual TLS of
+	// Internal (TS 33.122 cl. 6.6). Without it, there is no CAPIF-5.
+	Capif5 *Listener `yaml:"capif5,omitempty" valid:"optional"`
 	// Ca signs the certificates of the API invokers (TS 33.122 cl. 6.1 step 4).
 	Ca *Ca `yaml:"ca" valid:"required"`
 	// Token signs the access tokens (TS 29.222 cl. 5.6.2.3.2; TS 33.122
@@ -79,6 +93,28 @@ type Configuration struct {
 	// InvokerProfiles are the AFs that may onboard; the onboarding credential
 	// names the profile.
 	InvokerProfiles []InvokerProfile `yaml:"invokerProfiles" valid:"optional"`
+	// Notifications are the deliveries of the CCF (TS 29.222 cl. 7.6).
+	Notifications *Notifications `yaml:"notifications,omitempty" valid:"optional"`
+	// Logs is how the CCF keeps the API invocation logs (TS 23.222
+	// cl. 8.19.3 NOTE 2).
+	Logs *Logs `yaml:"logs,omitempty" valid:"optional"`
+}
+
+// Notifications is how the CCF delivers its notifications: the time for the
+// response of each attempt, and the attempts after the first one, 1 s, 3 s,
+// 9 s... later.
+type Notifications struct {
+	// Timeout is a Go duration ("2s").
+	Timeout string `yaml:"timeout,omitempty" valid:"optional"`
+	Retries *int   `yaml:"retries,omitempty" valid:"optional"`
+}
+
+// Logs is the storage of the API invocation logs, in memory: each entry for
+// Retention, and at most MaxEntries entries, the oldest leaving first.
+type Logs struct {
+	// Retention is a Go duration ("24h").
+	Retention  string `yaml:"retention,omitempty" valid:"optional"`
+	MaxEntries *int   `yaml:"maxEntries,omitempty" valid:"optional"`
 }
 
 type Listener struct {
@@ -108,6 +144,12 @@ func (i *Internal) Tls() bool {
 	return i.Certificate != ""
 }
 
+// Capif5ApiRoot returns the apiRoot of CAPIF-5: the name of the internal
+// interface, at the port of CAPIF-5.
+func (c *Configuration) Capif5ApiRoot() string {
+	return "https://" + net.JoinHostPort(c.Internal.Fqdn, strconv.Itoa(c.Capif5.Port))
+}
+
 // ApiRoot returns the apiRoot of the interface.
 func (i *Internal) ApiRoot() string {
 	if !i.Tls() {
@@ -123,17 +165,51 @@ type Ca struct {
 	Key string `yaml:"key" valid:"required"`
 	// InvokerCertLifetime is a Go duration ("8760h").
 	InvokerCertLifetime string `yaml:"invokerCertLifetime,omitempty" valid:"optional"`
-	// CrlUri is the CRL distribution point of the certificates of the API
-	// invokers (TS 33.310 cl. 6.1.3a).
-	CrlUri string `yaml:"crlUri,omitempty" valid:"optional"`
+	// CrlLdapUri and CrlUri are the names of the CRL distribution point of
+	// the certificates of the API invokers (TS 33.310 cl. 6.1.3a), in this
+	// order, in one point: the directory by LDAPv3 (TS 33.310 cl. 6.1a;
+	// RFC 4516) and HTTP.
+	CrlLdapUri string `yaml:"crlLdapUri,omitempty" valid:"optional"`
+	CrlUri     string `yaml:"crlUri,omitempty" valid:"optional"`
+	// OcspUri is the OCSP responder of the authority information access of
+	// the certificates of the API invokers (TS 33.310 table 6.1.3c.3-1;
+	// RFC 5280 cl. 4.2.2.1).
+	OcspUri string `yaml:"ocspUri,omitempty" valid:"optional"`
 	// CrlFile is where the CCF writes the CRL of this CA, in DER.
 	CrlFile string `yaml:"crlFile,omitempty" valid:"optional"`
+}
+
+// validateUris checks the URIs that go in the certificates of the API
+// invokers (RFC 5280 cl. 4.2.1.13 and 4.2.2.1): crlLdapUri an ldap:// URI
+// with a host, a DN and the single attribute certificateRevocationList;binary
+// (RFC 4516; RFC 4523 cl. 2.2), in the form that the readers of sbitls
+// support; the others HTTP, with a host.
+func (c *Ca) validateUris() error {
+	if c.CrlLdapUri != "" {
+		if err := sbitls.CheckLdapCrlUri(c.CrlLdapUri); err != nil {
+			return fmt.Errorf("invalid ca.crlLdapUri: %w", err)
+		}
+	}
+	for _, u := range []struct{ name, uri string }{{"crlUri", c.CrlUri}, {"ocspUri", c.OcspUri}} {
+		if u.uri == "" {
+			continue
+		}
+		parsed, err := url.Parse(u.uri)
+		if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
+			return fmt.Errorf("invalid ca.%s: an http URI with a host", u.name)
+		}
+	}
+	return nil
 }
 
 type Token struct {
 	// Key is an ECDSA P-256 private key: the tokens are signed with ES256
 	// (TS 33.210 cl. 6.3.3.1).
 	Key string `yaml:"key" valid:"required"`
+	// Certificate is the certificate of Key, issued by the CA of the CCF
+	// with id-kp-oauthAccessTokenSigning (RFC 9509). With it, the tokens
+	// carry its "x5t#S256" (TS 33.210 cl. 6.3.3.4).
+	Certificate string `yaml:"certificate,omitempty" valid:"optional"`
 	// Lifetime is a Go duration ("10m").
 	Lifetime string `yaml:"lifetime,omitempty" valid:"optional"`
 }
@@ -147,6 +223,17 @@ type Provider struct {
 	// NfInstanceId is the NF instance of the client certificate of the
 	// provider on CAPIF-3/4, with TLS.
 	NfInstanceId string `yaml:"nfInstanceId,omitempty" valid:"optional"`
+	// ApiManagement is the API management function of the provider
+	// (TS 23.222 cl. 6.3.6), on CAPIF-5.
+	ApiManagement *ApiManagement `yaml:"apiManagement,omitempty" valid:"optional"`
+}
+
+// ApiManagement is an API management function: its identifier, the
+// {subscriberId} of its event subscriptions, and the NF instance of its client
+// certificate on CAPIF-5.
+type ApiManagement struct {
+	Id           string `yaml:"id" valid:"required"`
+	NfInstanceId string `yaml:"nfInstanceId" valid:"required"`
 }
 
 // InvokerProfile lists the APIs an AF may use and the AF_IDs the NEF accepts
@@ -178,8 +265,36 @@ func (c *Configuration) validate() error {
 			return err
 		}
 	}
+	if c.Capif5 != nil {
+		if err := c.Capif5.validate("capif5"); err != nil {
+			return err
+		}
+		// CAPIF-5 has the mutual TLS of the internal interface (TS 33.122
+		// cl. 6.6).
+		if c.Internal == nil || !c.Internal.Tls() {
+			return errors.New("invalid capif5: it needs the certificate of the internal interface")
+		}
+		if c.Internal.Addr() == c.Capif5.Addr() || (c.Capif1e != nil && c.Capif1e.Addr() == c.Capif5.Addr()) {
+			return errors.New("invalid capif5: the address of another interface")
+		}
+	}
+	if _, err := c.Notifications.GetTimeout(); err != nil {
+		return err
+	}
+	if _, err := c.Notifications.GetRetries(); err != nil {
+		return err
+	}
+	if _, err := c.Logs.GetRetention(); err != nil {
+		return err
+	}
+	if _, err := c.Logs.GetMaxEntries(); err != nil {
+		return err
+	}
 	if c.Ca != nil {
 		if _, err := c.Ca.GetInvokerCertLifetime(); err != nil {
+			return err
+		}
+		if err := c.Ca.validateUris(); err != nil {
 			return err
 		}
 	}
@@ -190,6 +305,7 @@ func (c *Configuration) validate() error {
 	}
 	apfIds := map[string]bool{}
 	aefOwner := map[string]string{}
+	mgmtIds := map[string]bool{}
 	for i, p := range c.Providers {
 		if !scopeToken.MatchString(p.ApfId) {
 			return fmt.Errorf("invalid providers[%d].apfId: no '#', ':', ',', ';' or space", i)
@@ -214,6 +330,19 @@ func (c *Configuration) validate() error {
 			if err := uuid.Validate(p.NfInstanceId); err != nil {
 				return fmt.Errorf("invalid providers[%d].nfInstanceId: with TLS on the internal interface, "+
 					"the NF instance of the certificate of the provider", i)
+			}
+		}
+		if m := p.ApiManagement; m != nil {
+			if !scopeToken.MatchString(m.Id) {
+				return fmt.Errorf("invalid providers[%d].apiManagement.id: no '#', ':', ',', ';' or space", i)
+			}
+			if mgmtIds[m.Id] {
+				return fmt.Errorf("providers[%d]: apiManagement.id %q repeated", i, m.Id)
+			}
+			mgmtIds[m.Id] = true
+			if err := uuid.Validate(m.NfInstanceId); err != nil {
+				return fmt.Errorf("invalid providers[%d].apiManagement.nfInstanceId: "+
+					"the NF instance of the certificate of the API management function", i)
 			}
 		}
 	}
@@ -284,6 +413,52 @@ func (a *Ca) GetInvokerCertLifetime() (time.Duration, error) {
 	return d, nil
 }
 
+// GetTimeout returns the time for the response to a notification.
+func (n *Notifications) GetTimeout() (time.Duration, error) {
+	if n == nil || n.Timeout == "" {
+		return CcfDefaultNotificationTimeout, nil
+	}
+	d, err := time.ParseDuration(n.Timeout)
+	if err != nil || d < 100*time.Millisecond || d > time.Minute {
+		return 0, fmt.Errorf("invalid notifications.timeout %q: expected a duration from 100ms to 1m", n.Timeout)
+	}
+	return d, nil
+}
+
+// GetRetries returns the attempts after the first one.
+func (n *Notifications) GetRetries() (int, error) {
+	if n == nil || n.Retries == nil {
+		return CcfDefaultNotificationRetries, nil
+	}
+	if *n.Retries < 0 || *n.Retries > 5 {
+		return 0, fmt.Errorf("invalid notifications.retries %d: expected 0 to 5", *n.Retries)
+	}
+	return *n.Retries, nil
+}
+
+// GetRetention returns how long an entry of an API invocation log is kept.
+func (l *Logs) GetRetention() (time.Duration, error) {
+	if l == nil || l.Retention == "" {
+		return CcfDefaultLogRetention, nil
+	}
+	d, err := time.ParseDuration(l.Retention)
+	if err != nil || d < time.Minute || d > 30*24*time.Hour {
+		return 0, fmt.Errorf("invalid logs.retention %q: expected a duration from 1m to 720h", l.Retention)
+	}
+	return d, nil
+}
+
+// GetMaxEntries returns how many entries of API invocation logs are kept.
+func (l *Logs) GetMaxEntries() (int, error) {
+	if l == nil || l.MaxEntries == nil {
+		return CcfDefaultLogMaxEntries, nil
+	}
+	if *l.MaxEntries < 1 || *l.MaxEntries > 1000000 {
+		return 0, fmt.Errorf("invalid logs.maxEntries %d: expected 1 to 1000000", *l.MaxEntries)
+	}
+	return *l.MaxEntries, nil
+}
+
 // GetLifetime returns the lifetime of the access tokens.
 func (t *Token) GetLifetime() (time.Duration, error) {
 	if t == nil || t.Lifetime == "" {
@@ -314,6 +489,47 @@ func (c *Config) ProviderOf(nfInstanceId string) (Provider, bool) {
 	defer c.RUnlock()
 	for _, p := range c.Configuration.Providers {
 		if strings.EqualFold(p.NfInstanceId, nfInstanceId) {
+			return p, true
+		}
+	}
+	return Provider{}, false
+}
+
+// ProviderOfAef returns the API provider domain of the API exposing function
+// aefId.
+func (c *Config) ProviderOfAef(aefId string) (Provider, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for _, p := range c.Configuration.Providers {
+		for _, id := range p.AefIds {
+			if id == aefId {
+				return p, true
+			}
+		}
+	}
+	return Provider{}, false
+}
+
+// ProviderOfApiManagement returns the API provider domain of the API
+// management function id.
+func (c *Config) ProviderOfApiManagement(id string) (Provider, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for _, p := range c.Configuration.Providers {
+		if p.ApiManagement != nil && p.ApiManagement.Id == id {
+			return p, true
+		}
+	}
+	return Provider{}, false
+}
+
+// ProviderOfApiManagementInstance returns the API provider domain of the API
+// management function of the NF instance nfInstanceId.
+func (c *Config) ProviderOfApiManagementInstance(nfInstanceId string) (Provider, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for _, p := range c.Configuration.Providers {
+		if p.ApiManagement != nil && strings.EqualFold(p.ApiManagement.NfInstanceId, nfInstanceId) {
 			return p, true
 		}
 	}

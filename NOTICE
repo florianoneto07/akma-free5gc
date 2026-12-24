@@ -16,3 +16,7 @@ licensed under the GNU General Public License, version 3. They are
 distributed under the same license; see af/wolftls/COPYING. Binaries of the AF
 and of the Ua* client built with wolfSSL (build tag wolfssl) are covered by
 the same license.
+
+af/scripts/patch-ueransim.sh downloads utf8proc
+(https://github.com/JuliaStrings/utf8proc), licensed under the MIT license,
+and compiles it into the patched UERANSIM. This repository has no file of it.

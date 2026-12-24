@@ -3,6 +3,7 @@ package capif
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,10 +12,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +25,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ocsp"
 
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/config"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/logger"
@@ -45,15 +50,28 @@ type fakeCCF struct {
 	caFile string
 	nef    *fakeNEF
 
-	mu         sync.Mutex
-	crl        []byte
-	secrets    map[string]string
-	next       int
-	onboarded  int
-	offboarded int
-	tokens     int
-	expiresIn  int32
-	noOAuth    bool
+	crlURL  string
+	ocspURL string
+
+	mu  sync.Mutex
+	crl []byte
+	// ocspRevoked are the serial numbers that the OCSP responder of the CA
+	// gives as revoked; ocspRequests counts its requests by serial number.
+	ocspRevoked  map[int64]bool
+	ocspRequests map[int64]int
+	// serverStaple is the OCSP response that the server of CAPIF-1e sends
+	// with its certificate; clientStaple, the one of the last client
+	// certificate of an API invoker.
+	serverStaple []byte
+	clientStaple []byte
+	secrets      map[string]string
+	next         int
+	onboarded    int
+	offboarded   int
+	tokens       int
+	expiresIn    int32
+	noOAuth      bool
+	noServerAuth bool
 }
 
 // fakeNEF serves check-authentication of AEF_Security_API.
@@ -97,7 +115,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func newFakeCCF(t *testing.T) *fakeCCF {
 	t.Helper()
-	f := &fakeCCF{t: t, secrets: map[string]string{}, expiresIn: 600, nef: newFakeNEF(t)}
+	f := &fakeCCF{
+		t: t, secrets: map[string]string{}, expiresIn: 600, nef: newFakeNEF(t),
+		ocspRevoked: map[int64]bool{}, ocspRequests: map[int64]int{},
+	}
 	var err error
 	f.caKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
@@ -121,13 +142,17 @@ func newFakeCCF(t *testing.T) *fakeCCF {
 		_, _ = w.Write(f.crl)
 	}))
 	t.Cleanup(crl.Close)
+	f.crlURL = crl.URL + "/ccf-ca.crl"
+	responder := httptest.NewServer(http.HandlerFunc(f.respond))
+	t.Cleanup(responder.Close)
+	f.ocspURL = responder.URL + "/ocsp"
 	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	srvDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: big.NewInt(fakeServerSerial), Subject: pkix.Name{CommonName: "ccf"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
-		CRLDistributionPoints: []string{crl.URL + "/ccf-ca.crl"},
+		CRLDistributionPoints: []string{f.crlURL},
 	}, f.caCert, &srvKey.PublicKey, f.caKey)
 	if err != nil {
 		t.Fatal(err)
@@ -142,15 +167,80 @@ func newFakeCCF(t *testing.T) *fakeCCF {
 	mux.HandleFunc("PUT /capif-security/v1/trustedInvokers/{id}", f.securityMethod)
 	mux.HandleFunc("POST /capif-security/v1/securities/{id}/token", f.token)
 	f.srv = httptest.NewUnstartedServer(mux)
-	f.srv.TLS = &tls.Config{
+	f.srv.TLS = stapling(&tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}},
 		ClientAuth:   tls.VerifyClientCertIfGiven,
 		ClientCAs:    pool,
-	}
+	}, func() []byte {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.serverStaple
+	})
 	f.srv.EnableHTTP2 = true
 	f.srv.StartTLS()
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// stapling returns the TLS configuration base of a server whose certificate
+// goes with the OCSP response that staple gives in each handshake.
+func stapling(base *tls.Config, staple func() []byte) *tls.Config {
+	cfg := base.Clone()
+	cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		c := base.Clone()
+		c.NextProtos = []string{"h2", "http/1.1"}
+		c.Certificates = []tls.Certificate{base.Certificates[0]}
+		c.Certificates[0].OCSPStaple = staple()
+		return c, nil
+	}
+	return cfg
+}
+
+// ocspResponse is a response of the CA, as signer, for a serial number,
+// valid for an hour (RFC 6960 cl. 4.2.1).
+func ocspResponse(t *testing.T, ca *x509.Certificate, key *ecdsa.PrivateKey, serial *big.Int, revoked bool) []byte {
+	t.Helper()
+	status := ocsp.Good
+	if revoked {
+		status = ocsp.Revoked
+	}
+	now := time.Now()
+	der, err := ocsp.CreateResponse(ca, ca, ocsp.Response{
+		Status: status, SerialNumber: serial, ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour),
+		RevokedAt: now.Add(-time.Minute), RevocationReason: ocsp.KeyCompromise, IssuerHash: crypto.SHA256,
+	}, key)
+	if err != nil {
+		t.Error(err)
+	}
+	return der
+}
+
+// respond is the OCSP responder of the CA of the CCF: good, or revoked for
+// the serial numbers of ocspRevoked.
+func (f *fakeCCF) respond(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	req, err := ocsp.ParseRequest(body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.ocspRequests[req.SerialNumber.Int64()]++
+	revoked := f.ocspRevoked[req.SerialNumber.Int64()]
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/ocsp-response")
+	_, _ = w.Write(ocspResponse(f.t, f.caCert, f.caKey, req.SerialNumber, revoked))
+}
+
+// setServerStaple sets the OCSP response of the server of CAPIF-1e.
+func (f *fakeCCF) setServerStaple(der []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serverStaple = der
 }
 
 // signCrl makes the CRL of the CA of the CCF, with the given serials revoked.
@@ -180,6 +270,34 @@ func (f *fakeCCF) setNoOAuth(v bool) {
 	f.noOAuth = v
 }
 
+// setNoServerAuth makes the certificates of the onboardings for clients only.
+func (f *fakeCCF) setNoServerAuth(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noServerAuth = v
+}
+
+// issue returns a certificate of the CA of the CCF, with a CRL distribution
+// point, for the IP addresses.
+func (f *fakeCCF) issue(t *testing.T, cn string, serial int64, eku []x509.ExtKeyUsage, ips ...string) tls.Certificate {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: cn},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: eku,
+		CRLDistributionPoints: []string{f.crlURL},
+	}
+	for _, ip := range ips {
+		tmpl.IPAddresses = append(tmpl.IPAddresses, net.ParseIP(ip))
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, f.caCert, &key.PublicKey, f.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
 // restart forgets every API invoker, as a restarted CCF does.
 func (f *fakeCCF) restart() {
 	f.mu.Lock()
@@ -201,6 +319,7 @@ func (f *fakeCCF) invoker(r *http.Request, id string) bool {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.clientStaple = r.TLS.OCSPResponse
 	_, ok := f.secrets[id]
 	return ok
 }
@@ -226,12 +345,29 @@ func (f *fakeCCF) onboard(w http.ResponseWriter, r *http.Request) {
 	f.onboarded++
 	id, secret := "invoker-"+strconv.Itoa(f.next), "secret-"+strconv.Itoa(f.next)
 	f.secrets[id] = secret
+	serial, noServerAuth := int64(100+f.next), f.noServerAuth
 	f.mu.Unlock()
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(int64(100 + f.next)), Subject: pkix.Name{CommonName: id},
+	// As the CCF: also for the server of the notifications, at the host of
+	// the notificationDestination; the OCSP responder of the CA in the
+	// authority information access.
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: id},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}, f.caCert, pub, f.caKey)
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		OCSPServer:  []string{f.ocspURL},
+	}
+	if noServerAuth {
+		tmpl.ExtKeyUsage = tmpl.ExtKeyUsage[:1]
+	}
+	if u, err := url.Parse(d.NotificationDestination); err == nil {
+		if ip := net.ParseIP(u.Hostname()); ip != nil {
+			tmpl.IPAddresses = []net.IP{ip}
+		} else {
+			tmpl.DNSNames = []string{u.Hostname()}
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, f.caCert, pub, f.caKey)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -565,8 +701,8 @@ func TestChooseAEF(t *testing.T) {
 	oauth := []models.CapifSecurityMethod{models.CapifSecurityMethod_OAUTH}
 	psk := []models.CapifSecurityMethod{models.CapifSecurityMethod_PSK}
 	api := func(profiles ...models.CapifAefProfile) []models.CapifServiceApiDescription {
-		return []models.CapifServiceApiDescription{{ApiName: "3gpp-other", AefProfiles: profiles},
-			{ApiName: AkmaAPI, AefProfiles: profiles}}
+		return []models.CapifServiceApiDescription{{ApiName: "3gpp-other", ApiId: "api-other", AefProfiles: profiles},
+			{ApiName: AkmaAPI, ApiId: "api-akma", AefProfiles: profiles}}
 	}
 	for want, apis := range map[string][]models.CapifServiceApiDescription{
 		"http://192.168.16.130:8000 nef-aef": api(models.CapifAefProfile{AefId: "nef-aef", SecurityMethods: oauth,
@@ -585,9 +721,9 @@ func TestChooseAEF(t *testing.T) {
 			models.CapifAefProfile{AefId: "x", SecurityMethods: psk, DomainName: "x.example"},
 			models.CapifAefProfile{AefId: "c", SecurityMethods: oauth, DomainName: "nef.example/p"}),
 	} {
-		root, aef, err := chooseAEF(apis, "http")
-		if err != nil || root+" "+aef != want {
-			t.Fatalf("want %q, got %q %q %v", want, root, aef, err)
+		root, aef, apiID, err := chooseAEF(apis, "http")
+		if err != nil || root+" "+aef != want || apiID != "api-akma" {
+			t.Fatalf("want %q, got %q %q %q %v", want, root, aef, apiID, err)
 		}
 	}
 	for name, apis := range map[string][]models.CapifServiceApiDescription{
@@ -599,7 +735,7 @@ func TestChooseAEF(t *testing.T) {
 			InterfaceDescriptions: []models.CapifInterfaceDescription{{Ipv4Addr: "192.0.2.1", ApiPrefix: "p"}}}),
 		"none": nil,
 	} {
-		if _, _, err := chooseAEF(apis, "http"); err == nil {
+		if _, _, _, err := chooseAEF(apis, "http"); err == nil {
 			t.Fatalf("%s: accepted", name)
 		}
 	}
@@ -634,5 +770,153 @@ func TestState(t *testing.T) {
 	}
 	if err := removeState(path); err != nil {
 		t.Fatalf("removing twice: %v", err)
+	}
+}
+
+// testAEF is the CA of the certificates of the API exposing functions, with
+// its CRL, the aefCa of the AF.
+type testAEF struct {
+	key  *ecdsa.PrivateKey
+	cert *x509.Certificate
+	file string
+	crl  string
+}
+
+func newTestAEF(t *testing.T) *testAEF {
+	t.Helper()
+	a := &testAEF{}
+	a.key, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{Organization: []string{"AKMA test"}, CommonName: "AEF CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &a.key.PublicKey, a.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.cert, _ = x509.ParseCertificate(der)
+	a.file = filepath.Join(t.TempDir(), "aef-ca.pem")
+	if err := os.WriteFile(a.file, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	crl, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number: big.NewInt(1), ThisUpdate: time.Now().Add(-time.Minute), NextUpdate: time.Now().Add(time.Hour),
+	}, a.cert, a.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(crl) }))
+	t.Cleanup(srv.Close)
+	a.crl = srv.URL + "/aef-ca.crl"
+	return a
+}
+
+// tlsNEF is a NEF on CAPIF-2e over TLS: its certificate from the CA of the
+// AEFs, the client certificate of an API invoker of one CCF required. It
+// records the API invoker of each client certificate.
+type tlsNEF struct {
+	srv     *httptest.Server
+	mu      sync.Mutex
+	clients []string
+	// staples are the OCSP responses of the client certificates, and
+	// versions the TLS versions; staple is the response of the server.
+	staples  [][]byte
+	versions []uint16
+	staple   []byte
+}
+
+func newTLSNEF(t *testing.T, aef *testAEF, ccf *fakeCCF) *tlsNEF {
+	t.Helper()
+	n := &tlsNEF{}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "nef"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, CRLDistributionPoints: []string{aef.crl},
+	}, aef.cert, &key.PublicKey, aef.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients := x509.NewCertPool()
+	clients.AddCert(ccf.caCert)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /aef-security/v1/check-authentication", func(w http.ResponseWriter, r *http.Request) {
+		n.mu.Lock()
+		n.clients = append(n.clients, r.TLS.PeerCertificates[0].Subject.CommonName)
+		n.staples = append(n.staples, r.TLS.OCSPResponse)
+		n.versions = append(n.versions, r.TLS.Version)
+		n.mu.Unlock()
+		writeJSON(w, http.StatusOK, models.CapifCheckAuthenticationRsp{SupportedFeatures: "0"})
+	})
+	n.srv = httptest.NewUnstartedServer(mux)
+	n.srv.TLS = stapling(&tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clients,
+	}, func() []byte {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return n.staple
+	})
+	n.srv.EnableHTTP2 = true
+	n.srv.StartTLS()
+	t.Cleanup(n.srv.Close)
+	// The CCF publishes this NEF.
+	ccf.nef = &fakeNEF{srv: n.srv}
+	return n
+}
+
+func (n *tlsNEF) seen() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.clients...)
+}
+
+// TestTwoCCFsOverTLS: the AF as API invoker of two CAPIF core functions, one
+// per home network, in one process. Each API invoker reaches its NEF on
+// CAPIF-2e with its own certificate (TS 33.122 cl. 6.5.2.3), also after the
+// other one started: each NEF accepts only the API invokers of its CCF.
+func TestTwoCCFsOverTLS(t *testing.T) {
+	captureLog(t)
+	aef := newTestAEF(t)
+	f1, f2 := newFakeCCF(t), newFakeCCF(t)
+	n1, n2 := newTLSNEF(t, aef, f1), newTLSNEF(t, aef, f2)
+	c1, c2 := f1.settings(t, t.TempDir()), f2.settings(t, t.TempDir())
+	for _, c := range []*config.Capif{&c1, &c2} {
+		c.APIScheme, c.AefCA = "https", aef.file
+	}
+	i1, err := Start(context.Background(), c1, "AKMA AF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i2, err := Start(context.Background(), c2, "AKMA AF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(i1.APIRoot(), "https://") || len(n1.seen()) != 1 || len(n2.seen()) != 1 {
+		t.Fatalf("apiRoot %s; check-authentication at the NEFs: %v, %v", i1.APIRoot(), n1.seen(), n2.seen())
+	}
+	for _, c := range []struct {
+		i *Invoker
+		n *tlsNEF
+	}{{i1, n1}, {i2, n2}} {
+		rsp, err := c.i.HTTPClient().Post(c.i.APIRoot()+"/aef-security/v1/check-authentication", "application/json",
+			strings.NewReader(`{"apiInvokerId":"`+c.i.ID()+`","supportedFeatures":"0"}`))
+		if err != nil {
+			t.Fatalf("API invoker of %s after both starts: %v", c.i.cfg.CcfURI, err)
+		}
+		rsp.Body.Close()
+		if s := c.n.seen(); len(s) != 2 || s[1] != c.i.ID() {
+			t.Fatalf("NEF of %s: client certificates of %v", c.i.cfg.CcfURI, s)
+		}
+	}
+	// With the http scheme, no client of its own: the default one of the
+	// openapi package.
+	f3 := newFakeCCF(t)
+	i3, err := Start(context.Background(), f3.settings(t, t.TempDir()), "AKMA AF")
+	if err != nil || i3.HTTPClient() != nil {
+		t.Fatalf("http scheme: %v, client %v", err, i3.HTTPClient())
 	}
 }

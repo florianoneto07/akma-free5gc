@@ -1,0 +1,57 @@
+diff --git a/sbitls/crl.go b/sbitls/crl.go
+index bd01c5e..99e175c 100644
+--- a/sbitls/crl.go
++++ b/sbitls/crl.go
+@@ -131,6 +131,17 @@ func NewCrlChecker(log Logger) *CrlChecker {
+ 	return &CrlChecker{crls: newCrlStore(log)}
+ }
+ 
++// Check checks cert, issued by issuer, against the CRL of its distribution
++// point (TS 33.310 cl. 6.3.1), outside a handshake: for example the
++// certificate that signs the access tokens of the CAPIF core function. The
++// CRL is downloaded again after maxAge, or, with 0, after its nextUpdate.
++func (k *CrlChecker) Check(cert, issuer *x509.Certificate, maxAge time.Duration) error {
++	if cert == nil || issuer == nil {
++		return errors.New("certificate or issuer missing")
++	}
++	return k.crls.check(cert, issuer, maxAge)
++}
++
+ // VerifyConnection is for tls.Config: it runs after crypto/tls has checked the
+ // chain, in every handshake (TS 33.310 cl. 6.3.1).
+ func (k *CrlChecker) VerifyConnection(state tls.ConnectionState) error {
+diff --git a/sbitls/sbitls_test.go b/sbitls/sbitls_test.go
+index 6cf69e6..2e09c22 100644
+--- a/sbitls/sbitls_test.go
++++ b/sbitls/sbitls_test.go
+@@ -678,6 +678,30 @@ func TestCrlChecker(t *testing.T) {
+ 	}
+ }
+ 
++// TestCrlCheckerCheck checks a certificate outside a handshake: valid,
++// revoked once the CRL is fetched again after the maximum age, and without a
++// distribution point.
++func TestCrlCheckerCheck(t *testing.T) {
++	l := newLab(t)
++	cert := l.ca.issue(t, leafOptions{serial: 1, id: serverId, crl: l.crl.URL + "/ca.crl", dns: testName})
++	checker := NewCrlChecker(nil)
++	if err := checker.Check(cert.cert, l.ca.cert, 30*time.Millisecond); err != nil {
++		t.Fatalf("valid certificate refused: %v", err)
++	}
++	l.crl.body.Store(l.ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour), cert.cert))
++	time.Sleep(50 * time.Millisecond)
++	if err := checker.Check(cert.cert, l.ca.cert, 30*time.Millisecond); err == nil {
++		t.Error("revoked certificate accepted after the maximum age of the CRL")
++	}
++	noPoint := l.ca.issue(t, leafOptions{serial: 2, id: serverId, dns: testName})
++	if err := checker.Check(noPoint.cert, l.ca.cert, 0); err == nil {
++		t.Error("a certificate without a distribution point accepted")
++	}
++	if err := checker.Check(nil, l.ca.cert, 0); err == nil {
++		t.Error("no certificate accepted")
++	}
++}
++
+ func TestNotConfigured(t *testing.T) {
+ 	current.Store(nil)
+ 	if _, err := DialTLSContext(context.Background(), "tcp", "127.0.0.1:1", nil); !errors.Is(err, ErrNotConfigured) {

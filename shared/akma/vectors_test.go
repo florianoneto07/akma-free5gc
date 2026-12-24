@@ -14,31 +14,36 @@ import (
 	"github.com/florianoneto07/akma-free5gc/shared/akma/supi"
 )
 
+// vector is one vector of testdata/vectors.json.
+type vector struct {
+	Name          string            `json:"name"`
+	KAusf         string            `json:"k_ausf"`
+	Supi          string            `json:"supi"`
+	SupiKDFParam  string            `json:"supi_kdf_param"`
+	MCC           string            `json:"mcc"`
+	MNC           string            `json:"mnc"`
+	RID           string            `json:"rid"`
+	FQDN          string            `json:"fqdn"`
+	UaStarID      string            `json:"ua_star_id"`
+	SKAkma        string            `json:"s_k_akma"`
+	KAkma         string            `json:"k_akma"`
+	SATid         string            `json:"s_a_tid"`
+	ATid          string            `json:"a_tid"`
+	Realm         string            `json:"realm"`
+	AKID          map[string]string `json:"a_kid"`
+	AfIDTransport string            `json:"af_id_transport"`
+	AfIDKDFParam  string            `json:"af_id_kdf_param"`
+	SKAf          string            `json:"s_k_af"`
+	KAf           string            `json:"k_af"`
+	KAfBase64     string            `json:"k_af_base64"`
+}
+
 // vectorFile mirrors testdata/vectors.json, produced by
-// reference/kdf/gen_vectors.py (not 3GPP test vectors).
+// reference/kdf/gen_vectors.py (not 3GPP test vectors). SupiTypeVectors has
+// the SUPI types other than IMSI (TS 23.003 cl. 2.2A).
 type vectorFile struct {
-	Vectors []struct {
-		Name          string            `json:"name"`
-		KAusf         string            `json:"k_ausf"`
-		Supi          string            `json:"supi"`
-		SupiKDFParam  string            `json:"supi_kdf_param"`
-		MCC           string            `json:"mcc"`
-		MNC           string            `json:"mnc"`
-		RID           string            `json:"rid"`
-		FQDN          string            `json:"fqdn"`
-		UaStarID      string            `json:"ua_star_id"`
-		SKAkma        string            `json:"s_k_akma"`
-		KAkma         string            `json:"k_akma"`
-		SATid         string            `json:"s_a_tid"`
-		ATid          string            `json:"a_tid"`
-		Realm         string            `json:"realm"`
-		AKID          map[string]string `json:"a_kid"`
-		AfIDTransport string            `json:"af_id_transport"`
-		AfIDKDFParam  string            `json:"af_id_kdf_param"`
-		SKAf          string            `json:"s_k_af"`
-		KAf           string            `json:"k_af"`
-		KAfBase64     string            `json:"k_af_base64"`
-	} `json:"vectors"`
+	Vectors         []vector `json:"vectors"`
+	SupiTypeVectors []vector `json:"supi_type_vectors"`
 	Counterexamples []struct {
 		Name       string `json:"name"`
 		Vector     string `json:"vector"`
@@ -58,7 +63,7 @@ func load(t *testing.T) vectorFile {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Vectors) == 0 {
+	if len(f.Vectors) == 0 || len(f.SupiTypeVectors) == 0 {
 		t.Fatal("no vectors")
 	}
 	return f
@@ -90,7 +95,8 @@ var encodings = map[string]akid.Encoding{
 // the S strings and outputs of TS 33.535 A.2, A.3 and A.4, the A-KID in each
 // encoding, both forms of the AF identifier and the key encodings.
 func TestVectors(t *testing.T) {
-	for _, v := range load(t).Vectors {
+	f := load(t)
+	for _, v := range append(f.Vectors, f.SupiTypeVectors...) {
 		t.Run(v.Name, func(t *testing.T) {
 			kAusf := key(t, v.KAusf)
 
@@ -116,11 +122,18 @@ func TestVectors(t *testing.T) {
 			}
 			eq(t, "A-TID", codec.HexKey(atid), v.ATid)
 
-			hn, err := akid.NewHomeNetwork(v.MCC, v.MNC)
-			if err != nil {
-				t.Fatal(err)
+			// The realm of a SUPI in NAI format is its own (TS 23.003
+			// cl. 2.2B); that of an IMSI comes from the MCC and the MNC.
+			var hn akid.HomeNetwork
+			if realm, ok := p.Realm(); ok {
+				eq(t, "realm", realm, v.Realm)
+			} else {
+				hn, err = akid.NewHomeNetwork(v.MCC, v.MNC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				eq(t, "realm", hn.Domain(), v.Realm)
 			}
-			eq(t, "realm", hn.Domain(), v.Realm)
 			a, err := derive.AKID(kAusf, p, akid.RID(v.RID), hn)
 			if err != nil {
 				t.Fatal(err)
@@ -171,12 +184,13 @@ func TestVectors(t *testing.T) {
 // keys silently, and that the library refuses those inputs.
 func TestCounterexamples(t *testing.T) {
 	f := load(t)
+	all := append(f.Vectors, f.SupiTypeVectors...)
 	byName := map[string]int{}
-	for i, v := range f.Vectors {
+	for i, v := range all {
 		byName[v.Name] = i
 	}
 	for _, c := range f.Counterexamples {
-		v := f.Vectors[byName[c.Vector]]
+		v := all[byName[c.Vector]]
 		switch c.Name {
 		case "supi-with-imsi-prefix":
 			kAusf := key(t, v.KAusf)
@@ -187,6 +201,14 @@ func TestCounterexamples(t *testing.T) {
 			}
 			if _, err := derive.KAkma(kAusf, supi.Param(c.WrongInput)); err == nil {
 				t.Error("derive.KAkma accepted the SBI SUPI")
+			}
+		case "supi-with-nai-prefix":
+			// "nai-…" is itself a valid NAI: only the key tells the mistake.
+			kAusf := key(t, v.KAusf)
+			wrong, _ := kdf.Derive(kAusf[:], kdf.FCKAkma, kdf.String("AKMA"), kdf.String(c.WrongInput))
+			eq(t, "K_AKMA with prefix", codec.HexKey(wrong), c.KAkma)
+			if c.KAkma == v.KAkma {
+				t.Error("prefix does not change K_AKMA")
 			}
 		case "af-id-transport-as-p0":
 			k := key(t, v.KAkma)

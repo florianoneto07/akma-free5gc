@@ -1,0 +1,14 @@
+diff --git a/nefcfg.yaml b/nefcfg.yaml
+index 592ce13..961dbba 100644
+--- a/nefcfg.yaml
++++ b/nefcfg.yaml
+@@ -56,6 +56,9 @@ configuration:
+     invokerCrlMaxAge: 5s # how soon the NEF sees that an API invoker offboarded (TS 33.122 cl. 6.8)
+     allowNrfTokens: false # 3gpp-akma only with access tokens of the CCF (TS 29.522 cl. 7.2)
+     goneInvokerRetention: 1h # tokens of an offboarded or revoked API invoker refused (TS 33.122 cl. 6.8 step 8)
++    usageLimit: # revocation of the API invoker authorization by the AEF (TS 23.222 cl. 8.23.1)
++      requests: 20 # 0 turns it off
++      period: 1m
+ 
+ logger: # log output setting
+   enable: true # true or false

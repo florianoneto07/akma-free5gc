@@ -1,0 +1,1484 @@
+diff --git a/sbitls/crl.go b/sbitls/crl.go
+index c7d81f9..1732874 100644
+--- a/sbitls/crl.go
++++ b/sbitls/crl.go
+@@ -4,6 +4,8 @@ import (
+ 	"bytes"
+ 	"crypto/tls"
+ 	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -18,12 +20,13 @@ const (
+ 	crlMaxSize = 1 << 20
+ )
+ 
+-// crlStore keeps the CRLs by the URI of the distribution point. A CRL is
+-// fetched when it is not in memory and after its nextUpdate, one fetch per URI
++// crlStore keeps the CRLs by the distribution point. A CRL is fetched when it
++// is not in memory and after its nextUpdate, one fetch per distribution point
+ // at a time.
+ type crlStore struct {
+ 	mu      sync.Mutex
+ 	entries map[string]*crlEntry
++	skipped map[string]bool
+ 	client  *http.Client
+ 	log     Logger
+ }
+@@ -37,6 +40,7 @@ type crlEntry struct {
+ func newCrlStore(log Logger) *crlStore {
+ 	return &crlStore{
+ 		entries: make(map[string]*crlEntry),
++		skipped: make(map[string]bool),
+ 		log:     log,
+ 		client: &http.Client{
+ 			Timeout:   crlTimeout,
+@@ -48,15 +52,84 @@ func newCrlStore(log Logger) *crlStore {
+ 	}
+ }
+ 
+-// distributionPoint is the HTTP URI of the CRL distribution point of a
+-// certificate; only HTTP is supported (TS 33.310 cl. 6.1a).
+-func distributionPoint(cert *x509.Certificate) string {
+-	for _, uri := range cert.CRLDistributionPoints {
+-		if strings.HasPrefix(uri, "http://") {
+-			return uri
++// oidCRLDistributionPoints is the extension of the CRL distribution points
++// (RFC 5280 cl. 4.2.1.13).
++var oidCRLDistributionPoints = asn1.ObjectIdentifier{2, 5, 29, 31}
++
++type distributionPointName struct {
++	FullName     []asn1.RawValue  `asn1:"optional,tag:0"`
++	RelativeName pkix.RDNSequence `asn1:"optional,tag:1"`
++}
++
++type crlDistributionPoint struct {
++	DistributionPoint distributionPointName `asn1:"optional,tag:0"`
++	Reason            asn1.BitString        `asn1:"optional,tag:1"`
++	CRLIssuer         asn1.RawValue         `asn1:"optional,tag:2"`
++}
++
++// errNoDistributionPoint refuses a certificate without a distribution point
++// that the reader supports.
++var errNoDistributionPoint = errors.New("certificate without a CRL distribution point with an ldap:// or http:// URI")
++
++// distributionPoint returns the names of the first CRL distribution point of
++// a certificate with a name that the reader supports, in the order of the
++// certificate: "If the DistributionPointName contains multiple values, each
++// name describes a different mechanism to obtain the same CRL." (RFC 5280
++// cl. 4.2.1.13). The reader supports the ldap:// names of parseLdapURI
++// (TS 33.310 cl. 6.1a) and the http:// ones. An ldap:// name outside that
++// form is skipped, with a warning the first time.
++func (s *crlStore) distributionPoint(cert *x509.Certificate) []string {
++	for _, ext := range cert.Extensions {
++		if !ext.Id.Equal(oidCRLDistributionPoints) {
++			continue
+ 		}
++		var points []crlDistributionPoint
++		if rest, err := asn1.Unmarshal(ext.Value, &points); err != nil || len(rest) > 0 {
++			return nil
++		}
++		for _, point := range points {
++			var names []string
++			for _, name := range point.DistributionPoint.FullName {
++				// uniformResourceIdentifier [6] IA5String.
++				if name.Class != asn1.ClassContextSpecific || name.Tag != 6 {
++					continue
++				}
++				uri := string(name.Bytes)
++				switch {
++				case strings.HasPrefix(uri, "http://"):
++					names = append(names, uri)
++				case strings.HasPrefix(uri, "ldap://"):
++					if err := CheckLdapCrlUri(uri); err != nil {
++						s.skip(uri, err)
++						continue
++					}
++					names = append(names, uri)
++				}
++			}
++			if len(names) > 0 {
++				return names
++			}
++		}
++	}
++	return nil
++}
++
++func (s *crlStore) skip(uri string, err error) {
++	s.mu.Lock()
++	first := !s.skipped[uri]
++	s.skipped[uri] = true
++	s.mu.Unlock()
++	if first {
++		s.log.Warnf("CRL distribution point %s skipped: %v", uri, err)
+ 	}
+-	return ""
++}
++
++// issuerName is the name of the issuer of a certificate, in the logs.
++func issuerName(cert *x509.Certificate) string {
++	if cert.Issuer.CommonName != "" {
++		return cert.Issuer.CommonName
++	}
++	return cert.Issuer.String()
+ }
+ 
+ // revocationPolicy is how the certificates of a CA are checked.
+@@ -82,8 +155,8 @@ type revocationPolicy struct {
+ func (s *crlStore) checkPeer(cert, issuer *x509.Certificate, response []byte, server bool,
+ 	policy revocationPolicy,
+ ) error {
+-	if !policy.noCrl && distributionPoint(cert) == "" {
+-		return errors.New("certificate without an HTTP CRL distribution point")
++	if !policy.noCrl && len(s.distributionPoint(cert)) == 0 {
++		return errNoDistributionPoint
+ 	}
+ 	var result *ocspResult
+ 	if len(response) > 0 {
+@@ -111,13 +184,13 @@ func (s *crlStore) checkPeer(cert, issuer *x509.Certificate, response []byte, se
+ // CRL, or revoked (TS 33.310 cl. 6.3.1). maxAge, when not zero, is how long the
+ // CRL stays in memory before its nextUpdate.
+ func (s *crlStore) check(cert, issuer *x509.Certificate, maxAge time.Duration) error {
+-	uri := distributionPoint(cert)
+-	if uri == "" {
+-		return errors.New("certificate without an HTTP CRL distribution point")
++	names := s.distributionPoint(cert)
++	if len(names) == 0 {
++		return errNoDistributionPoint
+ 	}
+-	list, err := s.get(uri, []*x509.Certificate{issuer}, maxAge)
++	list, err := s.get(names, []*x509.Certificate{issuer}, maxAge, issuerName(cert))
+ 	if err != nil {
+-		return fmt.Errorf("CRL %s not available: %w", uri, err)
++		return fmt.Errorf("CRL of %s not available: %w", issuerName(cert), err)
+ 	}
+ 	for _, revoked := range list.RevokedCertificateEntries {
+ 		if revoked.SerialNumber.Cmp(cert.SerialNumber) == 0 {
+@@ -127,17 +200,23 @@ func (s *crlStore) check(cert, issuer *x509.Certificate, maxAge time.Duration) e
+ 	return nil
+ }
+ 
+-func (s *crlStore) prefetch(uri string, issuers []*x509.Certificate) error {
+-	_, err := s.get(uri, issuers, 0)
++func (s *crlStore) prefetch(names []string, issuers []*x509.Certificate, issuer string) error {
++	_, err := s.get(names, issuers, 0, issuer)
+ 	return err
+ }
+ 
+-func (s *crlStore) get(uri string, issuers []*x509.Certificate, maxAge time.Duration) (*x509.RevocationList, error) {
++// get returns the CRL of a distribution point, from memory or fetched by its
++// names, in order: the ldap:// name and, if it fails, the http:// one. The CRL
++// is the one of the distribution point, whatever the name it came by. issuer
++// names the CA in the logs.
++func (s *crlStore) get(names []string, issuers []*x509.Certificate, maxAge time.Duration, issuer string,
++) (*x509.RevocationList, error) {
++	key := strings.Join(names, " ")
+ 	s.mu.Lock()
+-	entry := s.entries[uri]
++	entry := s.entries[key]
+ 	if entry == nil {
+ 		entry = &crlEntry{}
+-		s.entries[uri] = entry
++		s.entries[key] = entry
+ 	}
+ 	s.mu.Unlock()
+ 
+@@ -148,17 +227,37 @@ func (s *crlStore) get(uri string, issuers []*x509.Certificate, maxAge time.Dura
+ 	if valid && (maxAge == 0 || now.Sub(entry.fetched) < maxAge) {
+ 		return entry.list, nil
+ 	}
+-	list, err := s.fetch(uri, issuers, now)
+-	if err != nil {
++	var list *x509.RevocationList
++	var from string
++	var failures []string
++	for i, uri := range names {
++		var err error
++		if strings.HasPrefix(uri, "ldap://") {
++			list, err = s.fetchLdap(uri, issuers, now)
++		} else {
++			list, err = s.fetchHTTP(uri, issuers, now)
++		}
++		if err == nil {
++			from = uri
++			break
++		}
++		failures = append(failures, fmt.Sprintf("%s: %v", uri, err))
++		if i+1 < len(names) {
++			s.log.Warnf("CRL of %s not fetched from %s: %v; trying %s", issuer, uri, err, names[i+1])
++		}
++	}
++	if from == "" {
++		err := errors.New(strings.Join(failures, "; "))
+ 		// The CRL in memory is still within its nextUpdate.
+ 		if valid {
+-			s.log.Warnf("CRL %s not fetched again: %v", uri, err)
++			s.log.Warnf("CRL of %s not fetched again: %v", issuer, err)
+ 			return entry.list, nil
+ 		}
+ 		return nil, err
+ 	}
++	s.log.Infof("CRL of %s fetched from %s", issuer, from)
+ 	if entry.list == nil || entry.list.Number.Cmp(list.Number) != 0 {
+-		s.log.Infof("CRL %s loaded: %d revoked, next update %s", uri, len(list.RevokedCertificateEntries),
++		s.log.Infof("CRL %s loaded: %d revoked, next update %s", from, len(list.RevokedCertificateEntries),
+ 			list.NextUpdate.UTC().Format(time.RFC3339))
+ 	}
+ 	entry.list, entry.fetched = list, now
+@@ -213,7 +312,7 @@ func (k *CrlChecker) verify(state tls.ConnectionState, server bool) error {
+ 		revocationPolicy{})
+ }
+ 
+-func (s *crlStore) fetch(uri string, issuers []*x509.Certificate, now time.Time) (*x509.RevocationList, error) {
++func (s *crlStore) fetchHTTP(uri string, issuers []*x509.Certificate, now time.Time) (*x509.RevocationList, error) {
+ 	resp, err := s.client.Get(uri)
+ 	if err != nil {
+ 		return nil, err
+@@ -229,6 +328,13 @@ func (s *crlStore) fetch(uri string, issuers []*x509.Certificate, now time.Time)
+ 	if len(der) > crlMaxSize {
+ 		return nil, fmt.Errorf("larger than %d octets", crlMaxSize)
+ 	}
++	return checkCRL(der, issuers, now)
++}
++
++// checkCRL reads a CRL and checks it (TS 33.310 cl. 6.1a and 6.3.1): version
++// 2, issued and signed by one of issuers, and within its thisUpdate and its
++// nextUpdate.
++func checkCRL(der []byte, issuers []*x509.Certificate, now time.Time) (*x509.RevocationList, error) {
+ 	list, err := x509.ParseRevocationList(der)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/sbitls/ldap.go b/sbitls/ldap.go
+new file mode 100644
+index 0000000..fb16d86
+--- /dev/null
++++ b/sbitls/ldap.go
+@@ -0,0 +1,493 @@
++package sbitls
++
++import (
++	"bufio"
++	"context"
++	"crypto/x509"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// The reader of the CRLs by LDAPv3 (TS 33.310 cl. 6.1a; RFC 4511; RFC 4523):
++// the ldap:// name of a distribution point (RFC 4516; RFC 5280 cl. 4.2.1.13)
++// with a host, a DN and the single attribute certificateRevocationList;binary.
++
++const (
++	// crlAttribute is the attribute of the CRL of a CA, transferred only with
++	// the option binary (RFC 4523 cl. 2.2).
++	crlAttribute = "certificateRevocationList;binary"
++	// ldapPort is the port of an ldap:// URI without one (RFC 4516 cl. 3).
++	ldapPort = "389"
++)
++
++// ldapURI is an ldap:// name of a distribution point, in the form the reader
++// supports.
++type ldapURI struct {
++	addr      string // the host and the port
++	dn        string
++	attribute string
++}
++
++// parseLdapURI reads an ldap:// URI (RFC 4516 cl. 2): the host, the port, 389
++// when it is missing, the DN, percent-decoded, and the attributes, the scope,
++// the filter and the extensions. The reader supports one attribute, the CRL;
++// the scope absent or base; the filter absent or (objectClass=*); and no
++// critical extension: "If an extension is not implemented and is marked
++// critical, the implementation MUST NOT process the URL."
++func parseLdapURI(raw string) (*ldapURI, error) {
++	u, err := url.Parse(raw)
++	if err != nil {
++		return nil, err
++	}
++	switch {
++	case u.Scheme != "ldap" || u.Opaque != "":
++		return nil, errors.New("not an ldap:// URI")
++	case u.User != nil:
++		return nil, errors.New("user information in the URI")
++	case u.Fragment != "":
++		return nil, errors.New("fragment in the URI")
++	case u.Hostname() == "":
++		return nil, errors.New("no host")
++	}
++	port := u.Port()
++	if port == "" {
++		port = ldapPort
++	}
++	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
++		return nil, fmt.Errorf("port %s", port)
++	}
++	l := &ldapURI{addr: net.JoinHostPort(u.Hostname(), port), dn: strings.TrimPrefix(u.Path, "/")}
++	if l.dn == "" {
++		return nil, errors.New("no DN")
++	}
++	fields := strings.Split(u.RawQuery, "?")
++	if len(fields) > 4 {
++		return nil, errors.New("more than four fields after the DN")
++	}
++	fields = append(fields, make([]string, 4-len(fields))...)
++	attrs, err := unescapeList(fields[0])
++	if err != nil {
++		return nil, err
++	}
++	if len(attrs) != 1 || !strings.EqualFold(attrs[0], crlAttribute) {
++		return nil, fmt.Errorf("attributes %q, not %s", fields[0], crlAttribute)
++	}
++	l.attribute = attrs[0]
++	scope, err := url.PathUnescape(fields[1])
++	if err != nil {
++		return nil, err
++	}
++	if scope != "" && !strings.EqualFold(scope, "base") {
++		return nil, fmt.Errorf("scope %s, not base", scope)
++	}
++	filter, err := url.PathUnescape(fields[2])
++	if err != nil {
++		return nil, err
++	}
++	if filter != "" && !strings.EqualFold(filter, "(objectClass=*)") {
++		return nil, fmt.Errorf("filter %s, not (objectClass=*)", filter)
++	}
++	extensions, err := unescapeList(fields[3])
++	if err != nil {
++		return nil, err
++	}
++	for _, e := range extensions {
++		if strings.HasPrefix(e, "!") {
++			return nil, fmt.Errorf("critical extension %s", e[1:])
++		}
++	}
++	return l, nil
++}
++
++// unescapeList reads a list separated by commas, each item percent-decoded.
++func unescapeList(field string) ([]string, error) {
++	if field == "" {
++		return nil, nil
++	}
++	var out []string
++	for _, item := range strings.Split(field, ",") {
++		v, err := url.PathUnescape(item)
++		if err != nil {
++			return nil, err
++		}
++		out = append(out, v)
++	}
++	return out, nil
++}
++
++// CheckLdapCrlUri says whether uri is an ldap:// name of a distribution point
++// that the reader supports.
++func CheckLdapCrlUri(uri string) error {
++	_, err := parseLdapURI(uri)
++	return err
++}
++
++// The requests of the reader, in BER (RFC 4511 cl. 5.1): the minimal form,
++// FALSE as 00 and no DEFAULT value.
++
++func berElement(id byte, parts ...[]byte) []byte {
++	n := 0
++	for _, p := range parts {
++		n += len(p)
++	}
++	out := []byte{id}
++	if n < 0x80 {
++		out = append(out, byte(n))
++	} else {
++		var size []byte
++		for v := n; v > 0; v >>= 8 {
++			size = append([]byte{byte(v)}, size...)
++		}
++		out = append(append(out, 0x80|byte(len(size))), size...)
++	}
++	for _, p := range parts {
++		out = append(out, p...)
++	}
++	return out
++}
++
++func berBytes(s string) []byte { return berElement(0x04, []byte(s)) }
++
++// ldapMessage is an LDAPMessage with a messageID of one octet.
++func ldapMessage(id byte, op []byte) []byte {
++	return berElement(0x30, []byte{0x02, 0x01, id}, op)
++}
++
++// The messageIDs of the exchange.
++const (
++	ldapBindID   = 1
++	ldapSearchID = 2
++	ldapUnbindID = 3
++)
++
++// ldapBind is the anonymous simple bind of LDAPv3 (RFC 4513 cl. 5.1.1).
++var ldapBind = ldapMessage(ldapBindID, berElement(0x60, []byte{0x02, 0x01, 0x03}, berBytes(""), berElement(0x80)))
++
++// ldapSearch is the search of the entry dn, with the scope baseObject, the
++// filter (objectClass=*) and the attribute (RFC 4511 cl. 4.5.1).
++func ldapSearch(dn, attribute string) []byte {
++	return ldapMessage(ldapSearchID, berElement(0x63,
++		berBytes(dn),
++		[]byte{0x0a, 0x01, 0x00}, // baseObject
++		[]byte{0x0a, 0x01, 0x00}, // neverDerefAliases
++		[]byte{0x02, 0x01, 0x00}, // sizeLimit
++		[]byte{0x02, 0x01, 0x00}, // timeLimit
++		[]byte{0x01, 0x01, 0x00}, // typesOnly FALSE
++		berElement(0x87, []byte("objectClass")),
++		berElement(0x30, berBytes(attribute))))
++}
++
++var ldapUnbind = ldapMessage(ldapUnbindID, []byte{0x42, 0x00})
++
++// The answers, read with the BER of RFC 4511 cl. 5.1: definite lengths, in
++// the short or the long form, minimal or not; the indefinite length and the
++// constructed OCTET STRING refused.
++
++type ber struct {
++	class, tag  int
++	constructed bool
++	value       []byte
++}
++
++func (e ber) is(class int, constructed bool, tag int) bool {
++	return e.class == class && e.constructed == constructed && e.tag == tag
++}
++
++// berLength reads a length; next gives the octets.
++func berLength(next func() (byte, error)) (int, error) {
++	first, err := next()
++	if err != nil {
++		return 0, err
++	}
++	if first < 0x80 {
++		return int(first), nil
++	}
++	if first == 0x80 {
++		return 0, errors.New("indefinite length")
++	}
++	n := 0
++	for i := 0; i < int(first&0x7f); i++ {
++		b, err := next()
++		if err != nil {
++			return 0, err
++		}
++		if n > crlMaxSize {
++			return 0, errors.New("length too large")
++		}
++		n = n<<8 | int(b)
++	}
++	return n, nil
++}
++
++func berRead(data []byte) (ber, []byte, error) {
++	if len(data) == 0 {
++		return ber{}, nil, errors.New("element missing")
++	}
++	e := ber{class: int(data[0] >> 6), constructed: data[0]&0x20 != 0, tag: int(data[0] & 0x1f)}
++	if e.tag == 0x1f {
++		return e, nil, errors.New("high tag number")
++	}
++	pos := 1
++	n, err := berLength(func() (byte, error) {
++		if pos >= len(data) {
++			return 0, errors.New("length truncated")
++		}
++		pos++
++		return data[pos-1], nil
++	})
++	if err != nil {
++		return e, nil, err
++	}
++	if n > len(data)-pos {
++		return e, nil, errors.New("element truncated")
++	}
++	if e.class == 0 && e.tag == 4 && e.constructed {
++		return e, nil, errors.New("constructed OCTET STRING")
++	}
++	e.value = data[pos : pos+n]
++	return e, data[pos+n:], nil
++}
++
++func berList(data []byte) ([]ber, error) {
++	var out []ber
++	for len(data) > 0 {
++		e, rest, err := berRead(data)
++		if err != nil {
++			return nil, err
++		}
++		out = append(out, e)
++		data = rest
++	}
++	return out, nil
++}
++
++// berInt reads an INTEGER or an ENUMERATED of at most four octets, minimal
++// (X.690 cl. 8.3.2).
++func berInt(e ber, tag int) (int, error) {
++	v := e.value
++	if !e.is(0, false, tag) || len(v) == 0 || len(v) > 4 ||
++		len(v) > 1 && (v[0] == 0 && v[1]&0x80 == 0 || v[0] == 0xff && v[1]&0x80 != 0) {
++		return 0, errors.New("not an INTEGER")
++	}
++	n := int(int8(v[0]))
++	for _, b := range v[1:] {
++		n = n<<8 | int(b)
++	}
++	return n, nil
++}
++
++// ldapReader reads the LDAPMessages of a connection, with at most left
++// octets in all.
++type ldapReader struct {
++	r    *bufio.Reader
++	left int
++}
++
++func (l *ldapReader) next() (byte, error) {
++	if l.left == 0 {
++		return 0, fmt.Errorf("larger than %d octets", crlMaxSize)
++	}
++	b, err := l.r.ReadByte()
++	if err == nil {
++		l.left--
++	}
++	return b, err
++}
++
++// message reads an LDAPMessage: its messageID and its protocolOp.
++func (l *ldapReader) message() (int, ber, error) {
++	first, err := l.next()
++	if err != nil {
++		return 0, ber{}, err
++	}
++	if first != 0x30 {
++		return 0, ber{}, errors.New("LDAPMessage is not a SEQUENCE")
++	}
++	n, err := berLength(l.next)
++	if err != nil {
++		return 0, ber{}, err
++	}
++	if n > l.left {
++		return 0, ber{}, fmt.Errorf("larger than %d octets", crlMaxSize)
++	}
++	pdu := make([]byte, n)
++	if _, err = io.ReadFull(l.r, pdu); err != nil {
++		return 0, ber{}, err
++	}
++	l.left -= n
++	parts, err := berList(pdu)
++	if err != nil {
++		return 0, ber{}, err
++	}
++	if len(parts) < 2 || len(parts) > 3 || parts[1].class != 1 {
++		return 0, ber{}, errors.New("not an LDAPMessage")
++	}
++	id, err := berInt(parts[0], 2)
++	if err != nil {
++		return 0, ber{}, err
++	}
++	return id, parts[1], nil
++}
++
++// ldapResult reads the resultCode and the diagnosticMessage of an LDAPResult
++// (RFC 4511 cl. 4.1.9).
++func ldapResult(op ber) (int, string, error) {
++	parts, err := berList(op.value)
++	if err != nil {
++		return 0, "", err
++	}
++	if !op.constructed || len(parts) < 3 {
++		return 0, "", errors.New("not an LDAPResult")
++	}
++	code, err := berInt(parts[0], 10)
++	if err != nil {
++		return 0, "", err
++	}
++	return code, string(parts[2].value), nil
++}
++
++// expect reads the answer of the request id: the protocolOp with the tag
++// given. A Notice of Disconnection (RFC 4511 cl. 4.4.1) is an error.
++func (l *ldapReader) expect(id, tag int) (ber, error) {
++	got, op, err := l.message()
++	if err != nil {
++		return op, err
++	}
++	if got == 0 {
++		code, diagnostic, _ := ldapResult(op)
++		return op, fmt.Errorf("notice of disconnection: result %d %s", code, diagnostic)
++	}
++	if got != id {
++		return op, fmt.Errorf("answer to message %d, not %d", got, id)
++	}
++	if op.tag != tag {
++		return op, fmt.Errorf("protocolOp %d, not %d", op.tag, tag)
++	}
++	return op, nil
++}
++
++// fetchLdap fetches the CRL of an ldap:// name in one connection, without TLS
++// (TS 33.310 cl. 7.1, NOTE 1): the anonymous bind, the search and the
++// unbind, in crlTimeout and with at most crlMaxSize octets. The first value of
++// the attribute that is a valid CRL is the result.
++func (s *crlStore) fetchLdap(uri string, issuers []*x509.Certificate, now time.Time) (*x509.RevocationList, error) {
++	u, err := parseLdapURI(uri)
++	if err != nil {
++		return nil, err
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), crlTimeout)
++	defer cancel()
++	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", u.addr)
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close() //nolint:errcheck
++	deadline, _ := ctx.Deadline()
++	if err = conn.SetDeadline(deadline); err != nil {
++		return nil, err
++	}
++	r := &ldapReader{r: bufio.NewReader(conn), left: crlMaxSize}
++	if _, err = conn.Write(ldapBind); err != nil {
++		return nil, err
++	}
++	op, err := r.expect(ldapBindID, 1)
++	if err != nil {
++		return nil, fmt.Errorf("bind: %w", err)
++	}
++	if code, diagnostic, err := ldapResult(op); err != nil || code != 0 {
++		return nil, fmt.Errorf("bind: result %d %s %v", code, diagnostic, err)
++	}
++	if _, err = conn.Write(ldapSearch(u.dn, u.attribute)); err != nil {
++		return nil, err
++	}
++	var values [][]byte
++	for done := false; !done; {
++		id, op, err := r.message()
++		if err != nil {
++			return nil, fmt.Errorf("search: %w", err)
++		}
++		if id == 0 {
++			code, diagnostic, _ := ldapResult(op)
++			return nil, fmt.Errorf("search: notice of disconnection: result %d %s", code, diagnostic)
++		}
++		if id != ldapSearchID {
++			return nil, fmt.Errorf("search: answer to message %d, not %d", id, ldapSearchID)
++		}
++		switch op.tag {
++		case 4: // SearchResultEntry
++			found, err := entryValues(op)
++			if err != nil {
++				return nil, fmt.Errorf("search: %w", err)
++			}
++			values = append(values, found...)
++		case 19: // SearchResultReference: not followed
++		case 5: // SearchResultDone
++			code, diagnostic, err := ldapResult(op)
++			if err != nil || code != 0 {
++				return nil, fmt.Errorf("search: result %d %s %v", code, diagnostic, err)
++			}
++			done = true
++		default:
++			return nil, fmt.Errorf("search: protocolOp %d", op.tag)
++		}
++	}
++	_, _ = conn.Write(ldapUnbind)
++	err = fmt.Errorf("no value of %s", u.attribute)
++	for i, v := range values {
++		list, checkErr := checkCRL(v, issuers, now)
++		if checkErr == nil {
++			return list, nil
++		}
++		if i == 0 {
++			err = checkErr
++		}
++	}
++	return nil, err
++}
++
++// entryValues reads the values of the CRL in a SearchResultEntry (RFC 4511
++// cl. 4.5.2), by the type of the attribute without its options.
++func entryValues(op ber) ([][]byte, error) {
++	parts, err := berList(op.value)
++	if err != nil {
++		return nil, err
++	}
++	if !op.constructed || len(parts) != 2 || !parts[0].is(0, false, 4) || !parts[1].is(0, true, 16) {
++		return nil, errors.New("not a SearchResultEntry")
++	}
++	attrs, err := berList(parts[1].value)
++	if err != nil {
++		return nil, err
++	}
++	var values [][]byte
++	for _, a := range attrs {
++		fields, err := berList(a.value)
++		if err != nil {
++			return nil, err
++		}
++		if !a.is(0, true, 16) || len(fields) != 2 || !fields[0].is(0, false, 4) || !fields[1].is(0, true, 17) {
++			return nil, errors.New("not a PartialAttribute")
++		}
++		name, _, _ := strings.Cut(string(fields[0].value), ";")
++		if !strings.EqualFold(name, "certificateRevocationList") && name != "2.5.4.39" {
++			continue
++		}
++		list, err := berList(fields[1].value)
++		if err != nil {
++			return nil, err
++		}
++		for _, v := range list {
++			if !v.is(0, false, 4) {
++				return nil, errors.New("value not an OCTET STRING")
++			}
++			values = append(values, v.value)
++		}
++	}
++	return values, nil
++}
+diff --git a/sbitls/ldap_test.go b/sbitls/ldap_test.go
+new file mode 100644
+index 0000000..7a389ef
+--- /dev/null
++++ b/sbitls/ldap_test.go
+@@ -0,0 +1,672 @@
++package sbitls
++
++import (
++	"bufio"
++	"bytes"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestParseLdapURI(t *testing.T) {
++	const dn = "CN=SBA test CA,O=5gc.mnc093.mcc208.3gppnetwork.org,C=FR"
++	const crl = "?certificateRevocationList;binary"
++	for _, c := range []struct {
++		uri, addr, dn string // addr empty: refused
++	}{
++		{"ldap://192.168.16.130:8389/CN=SBA%20test%20CA,O=5gc.mnc093.mcc208.3gppnetwork.org,C=FR" + crl, "192.168.16.130:8389", dn},
++		{"ldap://ca.example/CN=x" + crl, "ca.example:389", "CN=x"},
++		{"ldap://[::1]/CN=x" + crl, "[::1]:389", "CN=x"},
++		{"ldap://h:1/CN=a%5C%2Cb,O=c%3Fd" + crl, "h:1", `CN=a\,b,O=c?d`},
++		{"ldap://h/CN=x?CERTIFICATEREVOCATIONLIST;BINARY", "h:389", "CN=x"},
++		{"ldap://h/CN=x?certificateRevocationList%3Bbinary", "h:389", "CN=x"},
++		{"ldap://h/CN=x" + crl + "?base", "h:389", "CN=x"},
++		{"ldap://h/CN=x" + crl + "?BASE?(objectClass=*)", "h:389", "CN=x"},
++		{"ldap://h/CN=x" + crl + "??%28objectclass%3D%2A%29", "h:389", "CN=x"},
++		{"ldap://h/CN=x" + crl + "?", "h:389", "CN=x"},
++		{"ldap://h/CN=x" + crl + "???e-bindname=cn=a%2Co=b,x-other", "h:389", "CN=x"},
++		{"ldap:///CN=x" + crl, "", ""},
++		{"ldap://h" + crl, "", ""},
++		{"ldap://h/" + crl, "", ""},
++		{"ldap://h/CN=x", "", ""},
++		{"ldap://h/CN=x?cACertificate;binary", "", ""},
++		{"ldap://h/CN=x?certificateRevocationList", "", ""},
++		{"ldap://h/CN=x" + crl + ",cn", "", ""},
++		{"ldap://h/CN=x" + crl + "?one", "", ""},
++		{"ldap://h/CN=x" + crl + "?sub", "", ""},
++		{"ldap://h/CN=x" + crl + "??(cn=x)", "", ""},
++		{"ldap://h/CN=x" + crl + "???!e-bindname=cn=a", "", ""},
++		{"ldap://h/CN=x" + crl + "???x-a,!x-b", "", ""},
++		{"ldap://h/CN=x" + crl + "????", "", ""},
++		{"ldap://u@h/CN=x" + crl, "", ""},
++		{"ldap://h:0/CN=x" + crl, "", ""},
++		{"ldap://h:65536/CN=x" + crl, "", ""},
++		{"ldap://h/CN=x" + crl + "#f", "", ""},
++		{"ldap://h/CN=%zz" + crl, "", ""},
++		{"ldaps://h/CN=x" + crl, "", ""},
++		{"http://h/CN=x" + crl, "", ""},
++	} {
++		u, err := parseLdapURI(c.uri)
++		switch {
++		case c.addr == "" && err == nil:
++			t.Errorf("%s accepted", c.uri)
++		case c.addr != "" && err != nil:
++			t.Errorf("%s: %v", c.uri, err)
++		case c.addr != "" && (u.addr != c.addr || u.dn != c.dn || !strings.EqualFold(u.attribute, crlAttribute)):
++			t.Errorf("%s: %+v", c.uri, u)
++		}
++		if (CheckLdapCrlUri(c.uri) == nil) != (c.addr != "") {
++			t.Errorf("%s: CheckLdapCrlUri differs", c.uri)
++		}
++	}
++}
++
++// The answers of the test directory, with the lengths in the minimal form
++// or, with long, in the long form of four octets, as the liblber of OpenLDAP
++// may send them.
++
++func tlv(long bool, id byte, parts ...[]byte) []byte {
++	var body []byte
++	for _, p := range parts {
++		body = append(body, p...)
++	}
++	n := len(body)
++	out := []byte{id}
++	switch {
++	case long:
++		out = append(out, 0x84, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
++	case n < 0x80:
++		out = append(out, byte(n))
++	default:
++		var size []byte
++		for v := n; v > 0; v >>= 8 {
++			size = append([]byte{byte(v)}, size...)
++		}
++		out = append(append(out, 0x80|byte(len(size))), size...)
++	}
++	return append(out, body...)
++}
++
++// testDirectory is an LDAP server for the reader: it keeps the requests and
++// answers the bind and the search as its fields say.
++type testDirectory struct {
++	addr      string
++	long      bool     // every length in the long form
++	bindCode  int      // the result of the bind
++	doneCode  int      // the result of the search
++	entry     bool     // a SearchResultEntry before the SearchResultDone
++	values    [][]byte // the values of certificateRevocationList;binary in it
++	delay     time.Duration
++	answer    []byte // when set, the answer to the search, as it is
++	reference bool   // a SearchResultReference before the entry
++	hangup    bool   // the connection closed instead of the answer to the search
++
++	mu       sync.Mutex
++	requests []asn1.RawValue // the protocolOps, in order
++	ids      []int
++	conns    int
++}
++
++func newTestDirectory(t *testing.T, setup func(*testDirectory)) *testDirectory {
++	t.Helper()
++	d := &testDirectory{entry: true}
++	if setup != nil {
++		setup(d)
++	}
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	d.addr = ln.Addr().String()
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go d.serve(conn)
++		}
++	}()
++	return d
++}
++
++// uri is the ldap:// name of the directory for the entry dn.
++func (d *testDirectory) uri(dn string) string {
++	return "ldap://" + d.addr + "/" + strings.ReplaceAll(url.PathEscape(dn), "%2C", ",") + "?certificateRevocationList;binary"
++}
++
++func (d *testDirectory) result(id byte, tag byte, code int) []byte {
++	return tlv(d.long, 0x30, tlv(d.long, 0x02, []byte{id}),
++		tlv(d.long, tag, tlv(d.long, 0x0a, []byte{byte(code)}), tlv(d.long, 0x04), tlv(d.long, 0x04)))
++}
++
++func (d *testDirectory) serve(conn net.Conn) {
++	defer conn.Close() //nolint:errcheck
++	d.mu.Lock()
++	d.conns++
++	d.mu.Unlock()
++	r := bufio.NewReader(conn)
++	for {
++		id, op, err := readTestMessage(r)
++		if err != nil {
++			return
++		}
++		d.mu.Lock()
++		d.requests, d.ids = append(d.requests, op), append(d.ids, id)
++		d.mu.Unlock()
++		switch op.Tag {
++		case 0:
++			_, _ = conn.Write(d.result(byte(id), 0x61, d.bindCode))
++		case 3:
++			d.mu.Lock()
++			values := d.values
++			d.mu.Unlock()
++			time.Sleep(d.delay)
++			if d.hangup {
++				return
++			}
++			if d.answer != nil {
++				_, _ = conn.Write(d.answer)
++				continue
++			}
++			var out []byte
++			if d.reference {
++				out = append(out, tlv(d.long, 0x30, tlv(d.long, 0x02, []byte{byte(id)}),
++					tlv(d.long, 0x73, tlv(d.long, 0x04, []byte("ldap://other/"))))...)
++			}
++			if d.entry {
++				var encoded [][]byte
++				for _, v := range values {
++					encoded = append(encoded, tlv(d.long, 0x04, v))
++				}
++				var attrs []byte
++				if len(encoded) > 0 {
++					attrs = tlv(d.long, 0x30, tlv(d.long, 0x04, []byte("certificateRevocationList;binary")), tlv(d.long, 0x31, encoded...))
++				}
++				out = append(out, tlv(d.long, 0x30, tlv(d.long, 0x02, []byte{byte(id)}),
++					tlv(d.long, 0x64, tlv(d.long, 0x04, []byte("CN=CA")), tlv(d.long, 0x30, attrs)))...)
++			}
++			out = append(out, d.result(byte(id), 0x65, d.doneCode)...)
++			_, _ = conn.Write(out)
++		case 2:
++			return
++		}
++	}
++}
++
++// readTestMessage reads an LDAPMessage of the reader with encoding/asn1,
++// which takes DER only: the minimal form of its requests.
++func readTestMessage(r *bufio.Reader) (int, asn1.RawValue, error) {
++	var op asn1.RawValue
++	head := make([]byte, 2)
++	if _, err := io.ReadFull(r, head); err != nil {
++		return 0, op, err
++	}
++	n := int(head[1])
++	if n >= 0x80 {
++		size := make([]byte, n&0x7f)
++		if _, err := io.ReadFull(r, size); err != nil {
++			return 0, op, err
++		}
++		head, n = append(head, size...), 0
++		for _, b := range size {
++			n = n<<8 | int(b)
++		}
++	}
++	body := make([]byte, n)
++	if _, err := io.ReadFull(r, body); err != nil {
++		return 0, op, err
++	}
++	var m asn1.RawValue
++	if rest, err := asn1.Unmarshal(append(head, body...), &m); err != nil || len(rest) > 0 {
++		return 0, op, fmt.Errorf("not DER: %v", err)
++	}
++	var id int
++	rest, err := asn1.Unmarshal(m.Bytes, &id)
++	if err != nil {
++		return 0, op, err
++	}
++	if rest, err = asn1.Unmarshal(rest, &op); err != nil || len(rest) > 0 {
++		return 0, op, fmt.Errorf("protocolOp: %v", err)
++	}
++	return id, op, nil
++}
++
++// exchange waits for the unbind of the reader, and returns the requests.
++func (d *testDirectory) exchange(t *testing.T, want int) ([]asn1.RawValue, []int) {
++	t.Helper()
++	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
++		d.mu.Lock()
++		requests, ids := append([]asn1.RawValue(nil), d.requests...), append([]int(nil), d.ids...)
++		d.mu.Unlock()
++		if len(requests) >= want || time.Now().After(deadline) {
++			return requests, ids
++		}
++	}
++}
++
++// ldapLab has a CA, its CRL and a test directory with it.
++type ldapLab struct {
++	ca    *testCA
++	crl   []byte
++	store *crlStore
++	log   *logBuffer
++}
++
++func newLdapLab(t *testing.T) *ldapLab {
++	t.Helper()
++	l := &ldapLab{ca: newCA(t, "SBA test CA"), log: &logBuffer{}}
++	l.crl = l.ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
++	l.store = newCrlStore(l.log)
++	return l
++}
++
++func (l *ldapLab) fetch(d *testDirectory) (*x509.RevocationList, error) {
++	return l.store.fetchLdap(d.uri("CN=SBA test CA"), []*x509.Certificate{l.ca.cert}, time.Now())
++}
++
++func TestFetchLdap(t *testing.T) {
++	l := newLdapLab(t)
++	d := newTestDirectory(t, func(d *testDirectory) { d.values = [][]byte{l.crl} })
++	list, err := l.fetch(d)
++	if err != nil || !bytes.Equal(list.Raw, l.crl) {
++		t.Fatalf("CRL by LDAP: %v", err)
++	}
++	// The anonymous bind, the search of the entry and the unbind.
++	requests, ids := d.exchange(t, 3)
++	if len(requests) != 3 || fmt.Sprint(ids) != "[1 2 3]" {
++		t.Fatalf("requests %v", ids)
++	}
++	var version int
++	var name []byte
++	var auth asn1.RawValue
++	rest, err := asn1.Unmarshal(requests[0].Bytes, &version)
++	if err == nil {
++		rest, err = asn1.Unmarshal(rest, &name)
++	}
++	if err == nil {
++		rest, err = asn1.Unmarshal(rest, &auth)
++	}
++	if err != nil || len(rest) > 0 || requests[0].Tag != 0 || version != 3 || len(name) != 0 ||
++		auth.Class != asn1.ClassContextSpecific || auth.Tag != 0 || len(auth.Bytes) != 0 {
++		t.Errorf("bind: %v, version %d, name %q, auth %+v", err, version, name, auth)
++	}
++	var search struct {
++		Base                 []byte
++		Scope, Deref         asn1.Enumerated
++		SizeLimit, TimeLimit int
++		TypesOnly            bool
++		Filter               asn1.RawValue
++		Attributes           [][]byte
++	}
++	if _, err = asn1.UnmarshalWithParams(append([]byte{0x30}, requests[1].FullBytes[1:]...), &search, ""); err != nil {
++		t.Fatalf("search: %v", err)
++	}
++	if requests[1].Tag != 3 || string(search.Base) != "CN=SBA test CA" || search.Scope != 0 || search.TypesOnly ||
++		search.Filter.Class != asn1.ClassContextSpecific || search.Filter.Tag != 7 || string(search.Filter.Bytes) != "objectClass" ||
++		len(search.Attributes) != 1 || string(search.Attributes[0]) != "certificateRevocationList;binary" {
++		t.Errorf("search: %+v", search)
++	}
++	if requests[2].Tag != 2 || requests[2].IsCompound || len(requests[2].Bytes) != 0 {
++		t.Errorf("unbind: %+v", requests[2])
++	}
++
++	t.Run("long form", func(t *testing.T) {
++		d := newTestDirectory(t, func(d *testDirectory) { d.values, d.long = [][]byte{l.crl}, true })
++		if list, err := l.fetch(d); err != nil || !bytes.Equal(list.Raw, l.crl) {
++			t.Errorf("lengths in the long form: %v", err)
++		}
++	})
++	t.Run("first valid value", func(t *testing.T) {
++		other := newCA(t, "SBA test CA").crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
++		d := newTestDirectory(t, func(d *testDirectory) { d.values, d.reference = [][]byte{[]byte("x"), other, l.crl}, true })
++		if list, err := l.fetch(d); err != nil || !bytes.Equal(list.Raw, l.crl) {
++			t.Errorf("the valid value after two that are not: %v", err)
++		}
++	})
++	for _, c := range []struct {
++		name  string
++		setup func(*testDirectory)
++		err   string
++	}{
++		{"only values that are not valid", func(d *testDirectory) { d.values = [][]byte{[]byte("not a CRL"), l.crl[:10]} }, "malformed"},
++		{"of another CA", func(d *testDirectory) {
++			d.values = [][]byte{newCA(t, "other").crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))}
++		}, "issuer"},
++		{"out of date", func(d *testDirectory) {
++			d.values = [][]byte{l.ca.crl(t, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))}
++		}, "out of date"},
++		{"entry without the attribute", nil, "no value of certificateRevocationList;binary"},
++		{"no entry", func(d *testDirectory) { d.entry = false }, "no value"},
++		{"bind refused", func(d *testDirectory) { d.bindCode = 49 }, "bind: result 49"},
++		{"search refused", func(d *testDirectory) { d.doneCode = 32 }, "search: result 32"},
++		{"notice of disconnection", func(d *testDirectory) {
++			d.answer = tlv(false, 0x30, []byte{0x02, 0x01, 0x00}, tlv(false, 0x78, []byte{0x0a, 0x01, 0x02}, tlv(false, 0x04),
++				tlv(false, 0x04, []byte("bye")), tlv(false, 0x8a, []byte("1.3.6.1.4.1.1466.20036"))))
++		}, "notice of disconnection: result 2 bye"},
++		{"answer to another message", func(d *testDirectory) {
++			d.answer = tlv(false, 0x30, []byte{0x02, 0x01, 0x07}, tlv(false, 0x65, []byte{0x0a, 0x01, 0x00}, tlv(false, 0x04), tlv(false, 0x04)))
++		}, "answer to message 7"},
++		{"indefinite length", func(d *testDirectory) { d.answer = []byte{0x30, 0x80, 0x02, 0x01, 0x02, 0x00, 0x00} }, "indefinite length"},
++		{"constructed OCTET STRING", func(d *testDirectory) {
++			d.answer = tlv(false, 0x30, []byte{0x02, 0x01, 0x02}, tlv(false, 0x64, tlv(false, 0x24, tlv(false, 0x04, []byte("CN=CA"))), tlv(false, 0x30)))
++		}, "constructed OCTET STRING"},
++		{"high tag number", func(d *testDirectory) { d.answer = []byte{0x30, 0x06, 0x02, 0x01, 0x02, 0x7f, 0x01, 0x00} }, "high tag number"},
++		{"not an LDAPMessage", func(d *testDirectory) { d.answer = []byte{0x31, 0x00} }, "not a SEQUENCE"},
++		{"closed", func(d *testDirectory) { d.hangup = true }, "search: EOF"},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			d := newTestDirectory(t, c.setup)
++			list, err := l.fetch(d)
++			if err == nil || list != nil || !strings.Contains(err.Error(), c.err) {
++				t.Errorf("error %v, want %q", err, c.err)
++			}
++		})
++	}
++}
++
++func TestFetchLdapLimits(t *testing.T) {
++	l := newLdapLab(t)
++	// 2 s for all, as by HTTP.
++	slow := newTestDirectory(t, func(d *testDirectory) { d.values, d.delay = [][]byte{l.crl}, 3*time.Second })
++	start := time.Now()
++	if _, err := l.fetch(slow); err == nil || !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Errorf("slow directory: %v", err)
++	}
++	if took := time.Since(start); took < crlTimeout || took > crlTimeout+time.Second {
++		t.Errorf("slow directory given up after %s", took)
++	}
++	// crlMaxSize at most, in all the answers.
++	big := newTestDirectory(t, func(d *testDirectory) { d.values = [][]byte{make([]byte, crlMaxSize), l.crl} })
++	if _, err := l.fetch(big); err == nil || !strings.Contains(err.Error(), "larger than") {
++		t.Errorf("answer larger than the limit: %v", err)
++	}
++	half := newTestDirectory(t, func(d *testDirectory) { d.values = [][]byte{make([]byte, crlMaxSize/2), l.crl} })
++	if list, err := l.fetch(half); err != nil || !bytes.Equal(list.Raw, l.crl) {
++		t.Errorf("answer within the limit: %v", err)
++	}
++	// Nobody at the port.
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	closed := &testDirectory{addr: ln.Addr().String()}
++	_ = ln.Close()
++	if _, err := l.fetch(closed); err == nil {
++		t.Error("CRL from a closed port")
++	}
++}
++
++// crlPointExtension is a CRL distribution point with the names given, in
++// order; each list in points is one distribution point (RFC 5280
++// cl. 4.2.1.13).
++func crlPointExtension(t *testing.T, points ...[]string) pkix.Extension {
++	t.Helper()
++	var dps []crlDistributionPoint
++	for _, names := range points {
++		var full []asn1.RawValue
++		for _, name := range names {
++			full = append(full, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 6, Bytes: []byte(name)})
++		}
++		dps = append(dps, crlDistributionPoint{DistributionPoint: distributionPointName{FullName: full}})
++	}
++	value, err := asn1.Marshal(dps)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return pkix.Extension{Id: oidCRLDistributionPoints, Value: value}
++}
++
++// issuePoints issues a certificate with the distribution points given.
++func (ca *testCA) issuePoints(t *testing.T, serial int64, id string, points ...[]string) leaf {
++	t.Helper()
++	return ca.issue(t, leafOptions{serial: serial, id: id, dns: testName, types: []string{"AMF"}, points: points})
++}
++
++func TestDistributionPoint(t *testing.T) {
++	ca := newCA(t, "CA")
++	ldapName := "ldap://127.0.0.1:8389/CN=CA?certificateRevocationList;binary"
++	critical := "ldap://127.0.0.1:8389/CN=CA?certificateRevocationList;binary???!e-bindname=cn=x"
++	for _, c := range []struct {
++		name   string
++		points [][]string
++		want   []string
++	}{
++		{"one point, two names", [][]string{{ldapName, "http://h/ca.crl"}}, []string{ldapName, "http://h/ca.crl"}},
++		{"the order of the certificate", [][]string{{"http://h/ca.crl", ldapName}}, []string{"http://h/ca.crl", ldapName}},
++		{"a name that is skipped", [][]string{{critical, "http://h/ca.crl"}}, []string{"http://h/ca.crl"}},
++		{"only names that are skipped", [][]string{{critical, "https://h/ca.crl", "ldaps://h/CN=CA"}}, nil},
++		{"the first point with a name", [][]string{{"https://h/ca.crl"}, {ldapName}, {"http://h/other.crl"}}, []string{ldapName}},
++		{"one point per name", [][]string{{"http://h/a.crl"}, {"http://h/b.crl"}}, []string{"http://h/a.crl"}},
++	} {
++		log := &logBuffer{}
++		s := newCrlStore(log)
++		cert := ca.issuePoints(t, 5, serverId, c.points...)
++		for range 2 {
++			if got := s.distributionPoint(cert.cert); fmt.Sprint(got) != fmt.Sprint(c.want) {
++				t.Errorf("%s: %v, want %v", c.name, got, c.want)
++			}
++		}
++		if c.name == "a name that is skipped" && log.count("CRL distribution point "+critical+" skipped: critical extension e-bindname=cn=x") != 1 {
++			t.Errorf("%s: warnings %s", c.name, log)
++		}
++	}
++	// The list of crypto/x509, one point per URI.
++	cert := ca.issue(t, leafOptions{crl: "http://h/ca.crl"})
++	if got := newCrlStore(discard{}).distributionPoint(cert.cert); fmt.Sprint(got) != "[http://h/ca.crl]" {
++		t.Errorf("point of crypto/x509: %v", got)
++	}
++	if got := newCrlStore(discard{}).distributionPoint(ca.cert); got != nil {
++		t.Errorf("certificate without a point: %v", got)
++	}
++}
++
++// TestCrlByLdapThenHttp: in the handshakes, the CRL of the ldap:// name and,
++// if it fails, of the http:// one; the CRL is the one of the distribution
++// point.
++func TestCrlByLdapThenHttp(t *testing.T) {
++	setup := func(t *testing.T, directory bool) (*lab, *testDirectory, *Context, *Context, *logBuffer) {
++		l := newLab(t)
++		crl := l.ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
++		d := newTestDirectory(t, func(d *testDirectory) { d.values = [][]byte{crl} })
++		if !directory {
++			d.addr = closedAddr(t)
++		}
++		names := []string{d.uri("CN=CA"), l.crl.URL + "/ca.crl"}
++		log := &logBuffer{}
++		context := func(id string, serial int64, log Logger) *Context {
++			cert := l.ca.issuePoints(t, serial, id, names)
++			c, err := New(Config{Certificate: cert.certFile, Key: cert.keyFile, CA: l.ca.file, NfInstanceId: id, Logger: log})
++			if err != nil {
++				t.Fatal(err)
++			}
++			return c
++		}
++		return l, d, context(serverId, 1, discard{}), context(clientId, 2, log), log
++	}
++	t.Run("by LDAP", func(t *testing.T) {
++		l, d, server, client, log := setup(t, true)
++		addr := serve(t, server, nil).Listener.Addr().String()
++		if _, err := call(client, addr, testName); err != nil {
++			t.Fatal(err)
++		}
++		if l.crl.hits.Load() != 0 {
++			t.Error("CRL fetched by HTTP with the directory up")
++		}
++		if !log.has("info: CRL of CA fetched from "+d.uri("CN=CA")) || !log.has("info: CRL "+d.uri("CN=CA")+" loaded: 0 revoked") {
++			t.Errorf("log %s", log)
++		}
++	})
++	t.Run("by HTTP after LDAP", func(t *testing.T) {
++		l, d, server, client, log := setup(t, false)
++		addr := serve(t, server, nil).Listener.Addr().String()
++		if _, err := call(client, addr, testName); err != nil {
++			t.Fatal(err)
++		}
++		if l.crl.hits.Load() == 0 {
++			t.Error("CRL not fetched by HTTP")
++		}
++		if !log.has("warn: CRL of CA not fetched from "+d.uri("CN=CA")+": ") || !log.has("; trying "+l.crl.URL+"/ca.crl") ||
++			!log.has("info: CRL of CA fetched from "+l.crl.URL+"/ca.crl") {
++			t.Errorf("log %s", log)
++		}
++	})
++	t.Run("neither", func(t *testing.T) {
++		l, d, server, client, _ := setup(t, false)
++		addr := serve(t, server, nil).Listener.Addr().String()
++		l.crl.Close()
++		client.crls = newCrlStore(discard{})
++		server.crls = newCrlStore(discard{})
++		_, err := call(client, addr, testName)
++		if err == nil {
++			t.Fatal("handshake without a CRL accepted")
++		}
++		peer := client.leaf
++		check := newCrlStore(discard{}).check(peer, l.ca.cert, 0)
++		if check == nil || !strings.Contains(check.Error(), "CRL of CA not available: "+d.uri("CN=CA")+": ") ||
++			!strings.Contains(check.Error(), "; "+l.crl.URL+"/ca.crl: ") {
++			t.Errorf("error %v", check)
++		}
++	})
++	t.Run("revoked by the CRL of LDAP", func(t *testing.T) {
++		l := newLab(t)
++		d := newTestDirectory(t, nil)
++		names := []string{d.uri("CN=CA"), l.crl.URL + "/ca.crl"}
++		bad := l.ca.issuePoints(t, 7, clientId, names)
++		d.mu.Lock()
++		d.values = [][]byte{l.ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour), bad.cert)}
++		d.mu.Unlock()
++		good := l.ca.issuePoints(t, 1, serverId, names)
++		server, err := New(Config{Certificate: good.certFile, Key: good.keyFile, CA: l.ca.file})
++		if err != nil {
++			t.Fatal(err)
++		}
++		client, err := New(Config{Certificate: bad.certFile, Key: bad.keyFile, CA: l.ca.file})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = call(client, serve(t, server, nil).Listener.Addr().String(), testName); err == nil {
++			t.Error("client revoked by the CRL of the directory accepted")
++		}
++	})
++}
++
++func closedAddr(t *testing.T) string {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := ln.Addr().String()
++	_ = ln.Close()
++	return addr
++}
++
++// TestReaderAndRevocationService runs the revocation service of the project,
++// free5gc/crl, where its source is: the CRL by its directory and by HTTP.
++func TestReaderAndRevocationService(t *testing.T) {
++	source, err := filepath.Abs(filepath.Join("..", "..", "..", "crl"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = os.Stat(filepath.Join(source, "ldap.go")); err != nil {
++		t.Skip("no free5gc/crl with a directory at", source)
++	}
++	goBin, err := exec.LookPath("go")
++	if err != nil {
++		t.Skip("no go")
++	}
++	dir := t.TempDir()
++	bin := filepath.Join(dir, "crl-service")
++	build := exec.Command(goBin, "build", "-o", bin, ".")
++	build.Dir = source
++	build.Env = append(os.Environ(), "CGO_ENABLED=0")
++	if out, err := build.CombinedOutput(); err != nil {
++		t.Fatalf("build: %v: %s", err, out)
++	}
++
++	ca := newCA(t, "SBA test CA")
++	responder, key := ca.delegate(t, delegateOptions{})
++	writePem(t, filepath.Join(dir, "ocsp.pem"), "CERTIFICATE", responder.Raw)
++	keyDer, err := x509.MarshalPKCS8PrivateKey(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	writePem(t, filepath.Join(dir, "ocsp.key"), "PRIVATE KEY", keyDer)
++	revoked := ca.issue(t, leafOptions{serial: 7})
++	crl := ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour), revoked.cert)
++	if err = os.MkdirAll(filepath.Join(dir, "crl"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err = os.WriteFile(filepath.Join(dir, "crl", "sba-ca.crl"), crl, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	httpAddr, ldapAddr := closedAddr(t), closedAddr(t)
++	_, httpPort, _ := net.SplitHostPort(httpAddr)
++	_, ldapPortN, _ := net.SplitHostPort(ldapAddr)
++	config := fmt.Sprintf("configuration:\n  bindingIPv4: 127.0.0.1\n  port: %s\n  ldapPort: %s\n  directory: %s\n"+
++		"  cas:\n    - name: sba-ca\n      certificate: %s\n      responder: %s\n      responderKey: %s\n",
++		httpPort, ldapPortN, filepath.Join(dir, "crl"), ca.file, filepath.Join(dir, "ocsp.pem"), filepath.Join(dir, "ocsp.key"))
++	if err = os.WriteFile(filepath.Join(dir, "crlcfg.yaml"), []byte(config), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	service := exec.Command(bin, "-c", filepath.Join(dir, "crlcfg.yaml"), "-l", filepath.Join(dir, "crl.log"))
++	var out bytes.Buffer
++	service.Stdout, service.Stderr = &out, &out
++	if err = service.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		_ = service.Process.Kill()
++		_ = service.Wait()
++	})
++	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
++		conn, err := net.Dial("tcp", httpAddr)
++		if err == nil {
++			_ = conn.Close()
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("service not up: %s", out.String())
++		}
++	}
++
++	log := &logBuffer{}
++	s := newCrlStore(log)
++	ldapName := "ldap://" + ldapAddr + "/CN=SBA%20test%20CA?certificateRevocationList;binary"
++	list, err := s.fetchLdap(ldapName, []*x509.Certificate{ca.cert}, time.Now())
++	if err != nil || !bytes.Equal(list.Raw, crl) {
++		t.Fatalf("CRL by the directory of the service: %v", err)
++	}
++	// The CRL refuses the revoked certificate, by the ldap:// name; by the
++	// http:// one, with the directory off.
++	cert := ca.issuePoints(t, 7, "", []string{ldapName, "http://" + httpAddr + "/sba-ca.crl"})
++	if err = s.check(cert.cert, ca.cert, 0); err == nil || !strings.Contains(err.Error(), "revoked") {
++		t.Errorf("revoked certificate: %v", err)
++	}
++	off := ca.issuePoints(t, 7, "", []string{"ldap://" + closedAddr(t) + "/CN=SBA%20test%20CA?certificateRevocationList;binary",
++		"http://" + httpAddr + "/sba-ca.crl"})
++	if err = newCrlStore(log).check(off.cert, ca.cert, 0); err == nil || !strings.Contains(err.Error(), "revoked") {
++		t.Errorf("revoked certificate, by HTTP: %v", err)
++	}
++	if !log.has("info: CRL of SBA test CA fetched from "+ldapName) || !log.has("info: CRL of SBA test CA fetched from http://"+httpAddr) {
++		t.Errorf("log %s", log)
++	}
++	logs, _ := os.ReadFile(filepath.Join(dir, "crl.log"))
++	if !strings.Contains(string(logs), `base \"CN=SBA test CA\", scope baseObject, 1 entries`) {
++		t.Errorf("log of the service:\n%s", logs)
++	}
++}
+diff --git a/sbitls/ocsp_test.go b/sbitls/ocsp_test.go
+index 18e1196..2a39b9a 100644
+--- a/sbitls/ocsp_test.go
++++ b/sbitls/ocsp_test.go
+@@ -1054,7 +1054,7 @@ func TestClientChecksResponse(t *testing.T) {
+ 		cert := l.ca.issue(t, leafOptions{serial: 1, id: serverId, dns: testName, ocsp: l.responder.URL + "/ocsp"})
+ 		addr := staticServer(t, cert, buildResponse(t, l.ca, cert.cert, responseOptions{}), false)
+ 		_, err := dial(newClient(t, l, nil), addr, nil)
+-		if err == nil || !strings.Contains(err.Error(), "without an HTTP CRL distribution point") {
++		if err == nil || !strings.Contains(err.Error(), "without a CRL distribution point") {
+ 			t.Errorf("error %v", err)
+ 		}
+ 	})
+diff --git a/sbitls/sbitls.go b/sbitls/sbitls.go
+index 46f86f3..8db19c0 100644
+--- a/sbitls/sbitls.go
++++ b/sbitls/sbitls.go
+@@ -174,9 +174,9 @@ func New(cfg Config) (*Context, error) {
+ 	}
+ 
+ 	c.crls = newCrlStore(c.log)
+-	if uri := distributionPoint(c.leaf); uri != "" && cfg.KeyPair == nil {
+-		if err = c.crls.prefetch(uri, cas); err != nil {
+-			c.log.Warnf("CRL %s not available: %v", uri, err)
++	if names := c.crls.distributionPoint(c.leaf); len(names) > 0 && cfg.KeyPair == nil {
++		if err = c.crls.prefetch(names, cas, issuerName(c.leaf)); err != nil {
++			c.log.Warnf("CRL of %s not available: %v", issuerName(c.leaf), err)
+ 		}
+ 	}
+ 	issuer, err := issuerOf(c.leaf, cas, cfg.Issuer)
+diff --git a/sbitls/sbitls_test.go b/sbitls/sbitls_test.go
+index 392965f..e101998 100644
+--- a/sbitls/sbitls_test.go
++++ b/sbitls/sbitls_test.go
+@@ -79,6 +79,9 @@ type leafOptions struct {
+ 	// access; tlsFeature adds the TLS feature status_request (RFC 7633).
+ 	ocsp       string
+ 	tlsFeature bool
++	// points are the CRL distribution points, each with its names, in an
++	// extension of their own, instead of crl.
++	points [][]string
+ }
+ 
+ type leaf struct {
+@@ -138,6 +141,9 @@ func (ca *testCA) issue(t *testing.T, o leafOptions) leaf {
+ 		template.ExtraExtensions = append(template.ExtraExtensions,
+ 			pkix.Extension{Id: oidTLSFeature, Value: []byte{0x30, 0x03, 0x02, 0x01, statusRequest}})
+ 	}
++	if len(o.points) > 0 {
++		template.ExtraExtensions = append(template.ExtraExtensions, crlPointExtension(t, o.points...))
++	}
+ 	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
+ 	if err != nil {
+ 		t.Fatal(err)

@@ -65,6 +65,10 @@ func (s *Server) AKMA(req *coap.Message, store OSCOREStore, remote string) *coap
 	id := afid.AfID{FQDN: s.s.FQDN, Protocol: akmatls.UaStarOSCORE}
 	sess, kaf, err := s.ApplicationKey(context.Background(), id, r.AKID, remote)
 	switch {
+	case errors.Is(err, aanf.ErrNotServed):
+		logger.UaLog.Infof("A-KID %s refused without a request for its K_AF (AF_ID %s): %v; OSCORE context refused",
+			r.AKID, id.Transport(), err)
+		return diagnostic(coap.Forbidden, CauseAkmaKeyNotAvailable)
 	case errors.Is(err, aanf.ErrKeyNotAvailable):
 		logger.UaLog.Infof("No K_AKMA at the AAnF for A-KID %s (AF_ID %s): OSCORE context refused", r.AKID,
 			id.Transport())

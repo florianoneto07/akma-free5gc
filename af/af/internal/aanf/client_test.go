@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,13 +26,21 @@ const testAKid = "rid0000.atidiz1FN8DkMGyxwtfTVYsKUsWnzOJdBOLlQEiQlK2gHNA=@5gc.m
 // records the request body.
 func fakeAanf(t *testing.T, handler func(w http.ResponseWriter, req models.AkmaAfKeyRequest)) string {
 	t.Helper()
+	return fakeAanfHeaders(t, func(w http.ResponseWriter, req models.AkmaAfKeyRequest, _ http.Header) {
+		handler(w, req)
+	})
+}
+
+// fakeAanfHeaders is fakeAanf with the header fields of the request.
+func fakeAanfHeaders(t *testing.T, handler func(w http.ResponseWriter, req models.AkmaAfKeyRequest, h http.Header)) string {
+	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /naanf-akma/v1/retrieve-applicationkey", func(w http.ResponseWriter, r *http.Request) {
 		var req models.AkmaAfKeyRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("request body: %v", err)
 		}
-		handler(w, req)
+		handler(w, req, r.Header)
 	})
 	ts := httptest.NewUnstartedServer(h2c.NewHandler(mux, &http2.Server{}))
 	ts.Start()
@@ -47,9 +56,15 @@ func client(t *testing.T, apiRoot string) *Client {
 // testAfID is the AF_ID of the requests.
 var testAfID = afid.AfID{FQDN: "af1.akma.example", Protocol: afid.UaStarDigest}
 
+// The NF instance IDs of the AF and of the AAnF in the tests.
+const (
+	testAfInstance   = "2170454b-4cfa-406a-a77c-2137042b54b4"
+	testAanfInstance = "b6f417f0-06fa-4c38-b291-33066f5a5fe7"
+)
+
 func clientAnon(t *testing.T, apiRoot string, anonymous bool) *Client {
 	t.Helper()
-	return New(apiRoot, anonymous)
+	return New(apiRoot, anonymous, testAfInstance, testAanfInstance)
 }
 
 func writeJSON(w http.ResponseWriter, status int, contentType string, v any) {
@@ -81,6 +96,36 @@ func TestApplicationKey(t *testing.T) {
 	}
 }
 
+// With AKMA_GPSI_Support, the request has suppFeat "1" and the key the GPSI
+// that the AAnF gives in place of the SUPI (TS 29.535 cl. 4.2.2.3.2 and
+// table 5.1.8-1).
+func TestApplicationKeyGpsiSupport(t *testing.T) {
+	exp := time.Now().Add(time.Hour)
+	var got models.AkmaAfKeyRequest
+	root := fakeAanf(t, func(w http.ResponseWriter, req models.AkmaAfKeyRequest) {
+		got = req
+		writeJSON(w, http.StatusOK, "application/json", models.AkmaAfKeyData{
+			Kaf: codec.HexKey(kdf.Key{7}), Expiry: &exp, Gpsi: "msisdn-5511999990001", SuppFeat: "1",
+		})
+	})
+	k, err := client(t, root).WithGpsiSupport(true).ApplicationKey(context.Background(), testAfID, testAKid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SuppFeat != "1" {
+		t.Errorf("suppFeat of the request %q", got.SuppFeat)
+	}
+	if k.Gpsi != "msisdn-5511999990001" || k.Supi != "" {
+		t.Errorf("key %+v", k)
+	}
+	if _, err := client(t, root).ApplicationKey(context.Background(), testAfID, testAKid); err != nil {
+		t.Fatal(err)
+	}
+	if got.SuppFeat != "" {
+		t.Errorf("suppFeat without the option %q", got.SuppFeat)
+	}
+}
+
 // TestApplicationKeyAnonymous: an anonymous AF sends anonInd
 // (TS 33.535 cl. 6.2.2; TS 29.535 cl. 4.2.2.3.2).
 func TestApplicationKeyAnonymous(t *testing.T) {
@@ -96,6 +141,36 @@ func TestApplicationKeyAnonymous(t *testing.T) {
 	}
 	if !got.AnonInd || k.Supi != "" {
 		t.Fatalf("request %+v, key SUPI %q", got, k.Supi)
+	}
+}
+
+// TestHeaders: the User-Agent "AF-<NF Instance ID>" (TS 29.500
+// table 5.2.2.2-1) and 3gpp-Sbi-NF-Peer-Info, with srcinst and, when the
+// AAnF is known, dstinst (cl. 5.2.3.2.21).
+func TestHeaders(t *testing.T) {
+	exp := time.Now().Add(time.Hour)
+	var got http.Header
+	root := fakeAanfHeaders(t, func(w http.ResponseWriter, _ models.AkmaAfKeyRequest, h http.Header) {
+		got = h.Clone()
+		writeJSON(w, http.StatusOK, "application/json", models.AkmaAfKeyData{Kaf: codec.HexKey(kdf.Key{7}), Expiry: &exp})
+	})
+	if _, err := client(t, root).ApplicationKey(context.Background(), testAfID, testAKid); err != nil {
+		t.Fatal(err)
+	}
+	if ua := got.Get("User-Agent"); ua != "AF-"+testAfInstance {
+		t.Errorf("User-Agent %q", ua)
+	}
+	if info := got.Get("3gpp-Sbi-NF-Peer-Info"); info != "srcinst="+testAfInstance+"; dstinst="+testAanfInstance {
+		t.Errorf("3gpp-Sbi-NF-Peer-Info %q", info)
+	}
+
+	// The NF instance of the AAnF not configured: srcinst only.
+	if _, err := New(root, false, testAfInstance, "").ApplicationKey(context.Background(), testAfID,
+		testAKid); err != nil {
+		t.Fatal(err)
+	}
+	if info := got.Get("3gpp-Sbi-NF-Peer-Info"); info != "srcinst="+testAfInstance {
+		t.Errorf("3gpp-Sbi-NF-Peer-Info without the AAnF %q", info)
 	}
 }
 
@@ -133,6 +208,17 @@ func TestApplicationKeyErrors(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestNotServed: ErrNotServed is also an ErrKeyNotAvailable.
+func TestNotServed(t *testing.T) {
+	err := fmt.Errorf("%w: no AAnF for the Routing Indicator 012", ErrNotServed)
+	if !errors.Is(err, ErrNotServed) || !errors.Is(err, ErrKeyNotAvailable) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("errors.Is of %v", err)
+	}
+	if errors.Is(ErrKeyNotAvailable, ErrNotServed) {
+		t.Fatal("ErrKeyNotAvailable is not an ErrNotServed")
 	}
 }
 

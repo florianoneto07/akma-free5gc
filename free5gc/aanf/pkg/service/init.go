@@ -68,6 +68,7 @@ func NewApp(ctx context.Context, cfg *factory.Config) (*AanfApp, error) {
 		return nil, err
 	}
 	aanf.processor.Refresher = aanf.consumer
+	aanf.processor.Gpsi = aanf.consumer
 
 	aanf.ctx, aanf.cancel = context.WithCancel(ctx)
 

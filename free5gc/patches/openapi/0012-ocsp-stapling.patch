@@ -1,0 +1,2342 @@
+diff --git a/go.mod b/go.mod
+index 88d565d..865769c 100644
+--- a/go.mod
++++ b/go.mod
+@@ -12,7 +12,8 @@ require (
+ 	go.opentelemetry.io/contrib/instrumentation/net/http/httptrace/otelhttptrace v0.49.0
+ 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.49.0
+ 	go.opentelemetry.io/otel v1.24.0
+-	golang.org/x/net v0.38.0
++	golang.org/x/crypto v0.45.0
++	golang.org/x/net v0.47.0
+ 	golang.org/x/oauth2 v0.27.0
+ )
+ 
+@@ -25,7 +26,7 @@ require (
+ 	github.com/pmezard/go-difflib v1.0.0 // indirect
+ 	go.opentelemetry.io/otel/metric v1.24.0 // indirect
+ 	go.opentelemetry.io/otel/trace v1.24.0 // indirect
+-	golang.org/x/sys v0.31.0 // indirect
+-	golang.org/x/text v0.23.0 // indirect
++	golang.org/x/sys v0.38.0 // indirect
++	golang.org/x/text v0.31.0 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ )
+diff --git a/go.sum b/go.sum
+index 545be71..8415ae8 100644
+--- a/go.sum
++++ b/go.sum
+@@ -40,15 +40,17 @@ go.opentelemetry.io/otel/metric v1.24.0 h1:6EhoGWWK28x1fbpA4tYTOWBkPefTDQnb8WSGX
+ go.opentelemetry.io/otel/metric v1.24.0/go.mod h1:VYhLe1rFfxuTXLgj4CBiyz+9WYBA8pNGJgDcSFRKBco=
+ go.opentelemetry.io/otel/trace v1.24.0 h1:CsKnnL4dUAr/0llH9FKuc698G04IrpWV0MQA/Y1YELI=
+ go.opentelemetry.io/otel/trace v1.24.0/go.mod h1:HPc3Xr/cOApsBI154IU0OI0HJexz+aw5uPdbs3UCjNU=
+-golang.org/x/net v0.38.0 h1:vRMAPTMaeGqVhG5QyLJHqNDwecKTomGeqbnfZyKlBI8=
+-golang.org/x/net v0.38.0/go.mod h1:ivrbrMbzFq5J41QOQh0siUuly180yBYtLp+CKbEaFx8=
++golang.org/x/crypto v0.45.0 h1:jMBrvKuj23MTlT0bQEOBcAE0mjg8mK9RXFhRH6nyF3Q=
++golang.org/x/crypto v0.45.0/go.mod h1:XTGrrkGJve7CYK7J8PEww4aY7gM3qMCElcJQ8n8JdX4=
++golang.org/x/net v0.47.0 h1:Mx+4dIFzqraBXUugkia1OOvlD6LemFo1ALMHjrXDOhY=
++golang.org/x/net v0.47.0/go.mod h1:/jNxtkgq5yWUGYkaZGqo27cfGZ1c5Nen03aYrrKpVRU=
+ golang.org/x/oauth2 v0.27.0 h1:da9Vo7/tDv5RH/7nZDz1eMGS/q1Vv1N/7FCrBhI9I3M=
+ golang.org/x/oauth2 v0.27.0/go.mod h1:onh5ek6nERTohokkhCD/y2cV4Do3fxFHFuAejCkRWT8=
+ golang.org/x/sys v0.0.0-20220715151400-c0bba94af5f8/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+-golang.org/x/sys v0.31.0 h1:ioabZlmFYtWhL+TRYpcnNlLwhyxaM9kWTDEmfnprqik=
+-golang.org/x/sys v0.31.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
+-golang.org/x/text v0.23.0 h1:D71I7dUrlY+VX0gQShAThNGHFxZ13dGLBHQLVl1mJlY=
+-golang.org/x/text v0.23.0/go.mod h1:/BLNzu4aZCJ1+kcD0DNRotWKage4q2rGVAg4o22unh4=
++golang.org/x/sys v0.38.0 h1:3yZWxaJjBmCWXqhN1qh02AkOnCQ1poK6oF+a7xWL6Gc=
++golang.org/x/sys v0.38.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=
++golang.org/x/text v0.31.0 h1:aC8ghyu4JhP8VojJ2lEHBnochRno1sgL6nEi9WGFGMM=
++golang.org/x/text v0.31.0/go.mod h1:tKRAlv61yKIjGGHX/4tP1LTbc13YSec1pxVEWXzfoeM=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+ gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+diff --git a/sbitls/crl.go b/sbitls/crl.go
+index 99e175c..c7d81f9 100644
+--- a/sbitls/crl.go
++++ b/sbitls/crl.go
+@@ -59,6 +59,54 @@ func distributionPoint(cert *x509.Certificate) string {
+ 	return ""
+ }
+ 
++// revocationPolicy is how the certificates of a CA are checked.
++type revocationPolicy struct {
++	// noCrl: the certificates have no distribution point; only a revoked
++	// OCSP response refuses them.
++	noCrl bool
++	// crlMaxAge, when not zero, is how long the CRL stays in memory before
++	// its nextUpdate.
++	crlMaxAge time.Duration
++	// crlAlways: a good OCSP response does not replace the CRL.
++	crlAlways bool
++}
++
++// checkPeer checks the revocation of the certificate of a peer, issued by
++// issuer, with the OCSP response of the handshake, when there is one
++// (TS 33.310 cl. 6.3.1): the distribution point, mandatory with or without a
++// response (TS 33.310 table 6.1.3c.3-1 and cl. 6.1.3a); the response by the
++// rules of RFC 6960 cl. 3.2: good dispenses the CRL, revoked refuses, unknown
++// and an invalid response leave it to the CRL; a server whose certificate has
++// the TLS feature status_request needs a good response (RFC 7633 cl. 4.3.3);
++// then the CRL. server says that the peer is the server of the connection.
++func (s *crlStore) checkPeer(cert, issuer *x509.Certificate, response []byte, server bool,
++	policy revocationPolicy,
++) error {
++	if !policy.noCrl && distributionPoint(cert) == "" {
++		return errors.New("certificate without an HTTP CRL distribution point")
++	}
++	var result *ocspResult
++	if len(response) > 0 {
++		var err error
++		if result, err = checkOCSPResponse(response, cert, issuer, time.Now()); err != nil {
++			s.log.Warnf("TLS peer %s: OCSP response invalid (%v); checking the CRL", certName(cert), err)
++		} else {
++			s.log.Infof("TLS peer %s: OCSP %s", certName(cert), result.status)
++		}
++	}
++	if result != nil && result.status == ocspRevoked {
++		return fmt.Errorf("certificate %s revoked by OCSP response (%s)", cert.SerialNumber.Text(16),
++			result.revocation())
++	}
++	if server && hasStatusRequest(cert) && (result == nil || result.status != ocspGood) {
++		return errors.New("no good OCSP response from a server with the TLS feature status_request")
++	}
++	if policy.noCrl || result != nil && result.status == ocspGood && !policy.crlAlways {
++		return nil
++	}
++	return s.check(cert, issuer, policy.crlMaxAge)
++}
++
+ // check refuses a certificate without a distribution point, without a valid
+ // CRL, or revoked (TS 33.310 cl. 6.3.1). maxAge, when not zero, is how long the
+ // CRL stays in memory before its nextUpdate.
+@@ -117,8 +165,9 @@ func (s *crlStore) get(uri string, issuers []*x509.Certificate, maxAge time.Dura
+ 	return list, nil
+ }
+ 
+-// CrlChecker checks the CRL of a TLS peer outside the SBI, such as the server
+-// of CAPIF-1e, whose CA is not the one of the process.
++// CrlChecker checks the revocation of a TLS peer outside the SBI, such as the
++// server of CAPIF-1e, whose CA is not the one of the process: by the OCSP
++// response of the handshake and by the CRL.
+ type CrlChecker struct {
+ 	crls *crlStore
+ }
+@@ -142,13 +191,26 @@ func (k *CrlChecker) Check(cert, issuer *x509.Certificate, maxAge time.Duration)
+ 	return k.crls.check(cert, issuer, maxAge)
+ }
+ 
+-// VerifyConnection is for tls.Config: it runs after crypto/tls has checked the
+-// chain, in every handshake (TS 33.310 cl. 6.3.1).
+-func (k *CrlChecker) VerifyConnection(state tls.ConnectionState) error {
++// VerifyServer is the VerifyConnection of a client: it runs after crypto/tls
++// has checked the chain, in every handshake, and checks the revocation of the
++// server, with the TLS feature of its certificate (TS 33.310 cl. 6.3.1;
++// RFC 7633).
++func (k *CrlChecker) VerifyServer(state tls.ConnectionState) error {
++	return k.verify(state, true)
++}
++
++// VerifyClient is the VerifyConnection of a server: the revocation of the
++// client, with the OCSP response it sends in TLS 1.3.
++func (k *CrlChecker) VerifyClient(state tls.ConnectionState) error {
++	return k.verify(state, false)
++}
++
++func (k *CrlChecker) verify(state tls.ConnectionState, server bool) error {
+ 	if len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) < 2 {
+ 		return errors.New("peer certificate without a verified chain")
+ 	}
+-	return k.crls.check(state.VerifiedChains[0][0], state.VerifiedChains[0][1], 0)
++	return k.crls.checkPeer(state.VerifiedChains[0][0], state.VerifiedChains[0][1], state.OCSPResponse, server,
++		revocationPolicy{})
+ }
+ 
+ func (s *crlStore) fetch(uri string, issuers []*x509.Certificate, now time.Time) (*x509.RevocationList, error) {
+diff --git a/sbitls/ocsp.go b/sbitls/ocsp.go
+new file mode 100644
+index 0000000..c6c0cc3
+--- /dev/null
++++ b/sbitls/ocsp.go
+@@ -0,0 +1,474 @@
++package sbitls
++
++import (
++	"bytes"
++	"crypto"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rsa"
++	"crypto/sha1" //nolint:gosec // the byKey ResponderID is the SHA-1 of the key (RFC 6960 cl. 4.2.1)
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
++	"errors"
++	"fmt"
++	"math/big"
++	"time"
++)
++
++// The OCSP of RFC 6960: the request of the own certificate, for stapling,
++// and the check of the response of a peer (cl. 3.2). crypto/x509 has no OCSP;
++// the structures are the ones of cl. 4.1.1 and 4.2.1.
++
++var (
++	oidOCSPBasic   = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 48, 1, 1}
++	oidOCSPNonce   = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 48, 1, 2}
++	oidOCSPNoCheck = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 48, 1, 5}
++	// oidTLSFeature is id-pe-tlsfeature (RFC 7633 cl. 6).
++	oidTLSFeature = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 1, 24}
++)
++
++// statusRequest is the TLS extension status_request (RFC 6066 cl. 8), as a
++// TLS feature (RFC 7633 cl. 4.2).
++const statusRequest = 5
++
++// clockSkew is the tolerance of the times of a response.
++const clockSkew = 5 * time.Minute
++
++// certIDHashes are the hashes of the CertID: SHA-256 and SHA-384. The SHA-1,
++// the default of RFC 6960 implementations, is out (TS 33.310 cl. 6.1b).
++var certIDHashes = map[string]crypto.Hash{
++	"2.16.840.1.101.3.4.2.1": crypto.SHA256,
++	"2.16.840.1.101.3.4.2.2": crypto.SHA384,
++}
++
++// oidSHA256 is the hash of the CertID of the requests of this package.
++var oidSHA256 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
++
++// responseSignatures are the signatures accepted in a response: ECDSA and
++// RSA with SHA-256 or SHA-384 (TS 33.310 cl. 6.1b).
++var responseSignatures = map[string]x509.SignatureAlgorithm{
++	"1.2.840.10045.4.3.2":   x509.ECDSAWithSHA256,
++	"1.2.840.10045.4.3.3":   x509.ECDSAWithSHA384,
++	"1.2.840.113549.1.1.11": x509.SHA256WithRSA,
++	"1.2.840.113549.1.1.12": x509.SHA384WithRSA,
++}
++
++type ocspCertID struct {
++	HashAlgorithm  pkix.AlgorithmIdentifier
++	IssuerNameHash []byte
++	IssuerKeyHash  []byte
++	SerialNumber   *big.Int
++}
++
++type ocspSingleRequest struct {
++	ReqCert ocspCertID
++}
++
++type ocspTBSRequest struct {
++	RequestList []ocspSingleRequest
++}
++
++type ocspRequestMessage struct {
++	TBSRequest ocspTBSRequest
++}
++
++type ocspResponseMessage struct {
++	ResponseStatus asn1.Enumerated
++	ResponseBytes  ocspResponseBytes `asn1:"explicit,tag:0,optional"`
++}
++
++type ocspResponseBytes struct {
++	ResponseType asn1.ObjectIdentifier
++	Response     []byte
++}
++
++type ocspBasicResponse struct {
++	TBSResponseData    asn1.RawValue
++	SignatureAlgorithm pkix.AlgorithmIdentifier
++	Signature          asn1.BitString
++	Certs              []asn1.RawValue `asn1:"explicit,tag:0,optional"`
++}
++
++type ocspResponseData struct {
++	Version     int `asn1:"optional,explicit,default:0,tag:0"`
++	ResponderID asn1.RawValue
++	ProducedAt  time.Time `asn1:"generalized"`
++	Responses   []ocspSingleResponse
++	Extensions  []pkix.Extension `asn1:"optional,explicit,tag:1"`
++}
++
++type ocspSingleResponse struct {
++	CertID     ocspCertID
++	CertStatus asn1.RawValue
++	ThisUpdate time.Time        `asn1:"generalized"`
++	NextUpdate time.Time        `asn1:"optional,generalized,explicit,tag:0"`
++	Extensions []pkix.Extension `asn1:"optional,explicit,tag:1"`
++}
++
++type ocspRevokedInfo struct {
++	RevocationTime time.Time       `asn1:"generalized"`
++	Reason         asn1.Enumerated `asn1:"optional,explicit,tag:0,default:-1"`
++}
++
++// ocspStatus is the CertStatus of a SingleResponse (RFC 6960 cl. 2.2).
++type ocspStatus int
++
++const (
++	ocspGood ocspStatus = iota
++	ocspRevoked
++	ocspUnknown
++)
++
++func (s ocspStatus) String() string {
++	switch s {
++	case ocspGood:
++		return "good"
++	case ocspRevoked:
++		return "revoked"
++	default:
++		return "unknown"
++	}
++}
++
++// ocspResult is a response that passed the checks, for one certificate.
++type ocspResult struct {
++	status     ocspStatus
++	revokedAt  time.Time
++	reason     int // -1 when the response has no revocationReason
++	thisUpdate time.Time
++	nextUpdate time.Time
++}
++
++// crlReasons are the names of the CRLReason values (RFC 5280 cl. 5.3.1).
++var crlReasons = map[int]string{
++	0: "unspecified", 1: "keyCompromise", 2: "cACompromise", 3: "affiliationChanged", 4: "superseded",
++	5: "cessationOfOperation", 6: "certificateHold", 8: "removeFromCRL", 9: "privilegeWithdrawn", 10: "aACompromise",
++}
++
++// revocation describes a revoked status: the time and, when present, the
++// reason.
++func (r *ocspResult) revocation() string {
++	text := "at " + r.revokedAt.UTC().Format(time.RFC3339)
++	if r.reason >= 0 {
++		name, ok := crlReasons[r.reason]
++		if !ok {
++			name = fmt.Sprint(r.reason)
++		}
++		text += ", reason " + name
++	}
++	return text
++}
++
++// subjectKeyBits returns the subjectPublicKey of a certificate, without the
++// tag, the length and the number of unused bits: what issuerKeyHash and the
++// byKey ResponderID hash (RFC 6960 cl. 4.1.1 and 4.2.1).
++func subjectKeyBits(cert *x509.Certificate) ([]byte, error) {
++	var info struct {
++		Algorithm pkix.AlgorithmIdentifier
++		PublicKey asn1.BitString
++	}
++	if rest, err := asn1.Unmarshal(cert.RawSubjectPublicKeyInfo, &info); err != nil || len(rest) > 0 {
++		return nil, errors.New("subjectPublicKeyInfo not readable")
++	}
++	return info.PublicKey.RightAlign(), nil
++}
++
++// issuerHashes returns the issuerNameHash and the issuerKeyHash of a CertID
++// of a certificate of issuer.
++func issuerHashes(issuer *x509.Certificate, hash crypto.Hash) (name, key []byte, err error) {
++	bits, err := subjectKeyBits(issuer)
++	if err != nil {
++		return nil, nil, err
++	}
++	h := hash.New()
++	h.Write(issuer.RawSubject)
++	name = h.Sum(nil)
++	h.Reset()
++	h.Write(bits)
++	return name, h.Sum(nil), nil
++}
++
++// ocspRequest returns the OCSPRequest of a certificate: one CertID, with
++// SHA-256, without nonce and without signature (RFC 6960 cl. 4.1.1; the
++// parameters of the hash absent, RFC 5754 cl. 2).
++func ocspRequest(cert, issuer *x509.Certificate) ([]byte, error) {
++	name, key, err := issuerHashes(issuer, crypto.SHA256)
++	if err != nil {
++		return nil, err
++	}
++	return asn1.Marshal(ocspRequestMessage{TBSRequest: ocspTBSRequest{RequestList: []ocspSingleRequest{{
++		ReqCert: ocspCertID{
++			HashAlgorithm:  pkix.AlgorithmIdentifier{Algorithm: oidSHA256},
++			IssuerNameHash: name,
++			IssuerKeyHash:  key,
++			SerialNumber:   cert.SerialNumber,
++		},
++	}}}})
++}
++
++// ocspResponseStatuses are the names of OCSPResponseStatus (RFC 6960
++// cl. 4.2.1).
++var ocspResponseStatuses = map[int]string{
++	1: "malformedRequest", 2: "internalError", 3: "tryLater", 5: "sigRequired", 6: "unauthorized",
++}
++
++// checkOCSPResponse checks the response of cert, issued by issuer, by the
++// rules of RFC 6960 cl. 3.2 and TS 33.310 cl. 6.1b: a basic response, the
++// SingleResponse of the whole CertID of the certificate, the signature of the
++// issuer or of a responder it delegated, the ResponderID of the signer, the
++// times and the critical extensions.
++func checkOCSPResponse(der []byte, cert, issuer *x509.Certificate, now time.Time) (*ocspResult, error) {
++	var msg ocspResponseMessage
++	if rest, err := asn1.Unmarshal(der, &msg); err != nil || len(rest) > 0 {
++		return nil, errors.New("not an OCSPResponse")
++	}
++	if msg.ResponseStatus != 0 {
++		name, ok := ocspResponseStatuses[int(msg.ResponseStatus)]
++		if !ok {
++			name = fmt.Sprint(int(msg.ResponseStatus))
++		}
++		return nil, fmt.Errorf("responder error %s", name)
++	}
++	if !msg.ResponseBytes.ResponseType.Equal(oidOCSPBasic) {
++		return nil, errors.New("not a basic response")
++	}
++	var basic ocspBasicResponse
++	if rest, err := asn1.Unmarshal(msg.ResponseBytes.Response, &basic); err != nil || len(rest) > 0 {
++		return nil, errors.New("BasicOCSPResponse not readable")
++	}
++	var data ocspResponseData
++	if rest, err := asn1.Unmarshal(basic.TBSResponseData.FullBytes, &data); err != nil || len(rest) > 0 {
++		return nil, errors.New("ResponseData not readable")
++	}
++	if data.Version != 0 {
++		return nil, fmt.Errorf("version %d", data.Version)
++	}
++	single, err := findSingleResponse(data.Responses, cert, issuer)
++	if err != nil {
++		return nil, err
++	}
++	if err = checkResponseSigner(&basic, &data, issuer, now); err != nil {
++		return nil, err
++	}
++	if single.ThisUpdate.After(now.Add(clockSkew)) {
++		return nil, fmt.Errorf("thisUpdate %s in the future", single.ThisUpdate.UTC().Format(time.RFC3339))
++	}
++	if single.NextUpdate.IsZero() {
++		return nil, errors.New("without nextUpdate")
++	}
++	if !now.Before(single.NextUpdate.Add(clockSkew)) {
++		return nil, fmt.Errorf("nextUpdate %s passed", single.NextUpdate.UTC().Format(time.RFC3339))
++	}
++	for _, ext := range data.Extensions {
++		if ext.Critical && !ext.Id.Equal(oidOCSPNonce) {
++			return nil, fmt.Errorf("unknown critical extension %s", ext.Id)
++		}
++	}
++	for _, ext := range single.Extensions {
++		if ext.Critical {
++			return nil, fmt.Errorf("unknown critical extension %s in the SingleResponse", ext.Id)
++		}
++	}
++	result := &ocspResult{reason: -1, thisUpdate: single.ThisUpdate, nextUpdate: single.NextUpdate}
++	status := single.CertStatus
++	if status.Class != asn1.ClassContextSpecific {
++		return nil, errors.New("certStatus not readable")
++	}
++	switch status.Tag {
++	case 0:
++		result.status = ocspGood
++	case 1:
++		var info ocspRevokedInfo
++		if rest, err := asn1.UnmarshalWithParams(status.FullBytes, &info, "tag:1"); err != nil || len(rest) > 0 {
++			return nil, errors.New("RevokedInfo not readable")
++		}
++		result.status, result.revokedAt, result.reason = ocspRevoked, info.RevocationTime, int(info.Reason)
++	case 2:
++		result.status = ocspUnknown
++	default:
++		return nil, errors.New("certStatus not readable")
++	}
++	return result, nil
++}
++
++// findSingleResponse returns the SingleResponse of the certificate: a CertID
++// with SHA-256 or SHA-384, the hashes of the issuer and the serial number of
++// the certificate (RFC 6960 cl. 3.2 item 1).
++func findSingleResponse(responses []ocspSingleResponse, cert, issuer *x509.Certificate) (*ocspSingleResponse, error) {
++	for i := range responses {
++		id := &responses[i].CertID
++		hash, ok := certIDHashes[id.HashAlgorithm.Algorithm.String()]
++		if !ok || id.SerialNumber == nil || id.SerialNumber.Cmp(cert.SerialNumber) != 0 {
++			continue
++		}
++		name, key, err := issuerHashes(issuer, hash)
++		if err != nil {
++			return nil, err
++		}
++		if bytes.Equal(id.IssuerNameHash, name) && bytes.Equal(id.IssuerKeyHash, key) {
++			return &responses[i], nil
++		}
++	}
++	return nil, errors.New("no SingleResponse for the certificate")
++}
++
++// checkResponseSigner checks who signed the response: the issuer of the
++// certificate, or a certificate of certs that it issued, with the same key,
++// for id-kp-OCSPSigning and with id-pkix-ocsp-nocheck (RFC 6960 cl. 4.2.2.2
++// and 4.2.2.2.1); the ResponderID of that signer (cl. 4.2.2.3); and the
++// signature.
++func checkResponseSigner(basic *ocspBasicResponse, data *ocspResponseData, issuer *x509.Certificate,
++	now time.Time,
++) error {
++	algorithm, ok := responseSignatures[basic.SignatureAlgorithm.Algorithm.String()]
++	if !ok {
++		return fmt.Errorf("signature algorithm %s", basic.SignatureAlgorithm.Algorithm)
++	}
++	signature := basic.Signature.RightAlign()
++	signed := basic.TBSResponseData.FullBytes
++	match, err := responderIs(data.ResponderID, issuer)
++	if err != nil {
++		return err
++	}
++	if match {
++		if err = checkSignerKey(issuer, algorithm); err != nil {
++			return err
++		}
++		if err = issuer.CheckSignature(algorithm, signed, signature); err != nil {
++			return fmt.Errorf("signature of the CA: %w", err)
++		}
++		return nil
++	}
++	refused := errors.New("signed by neither the CA nor a responder of its certs")
++	for _, raw := range basic.Certs {
++		signer, parseErr := x509.ParseCertificate(raw.FullBytes)
++		if parseErr != nil {
++			continue
++		}
++		if is, idErr := responderIs(data.ResponderID, signer); idErr != nil || !is {
++			continue
++		}
++		if err = checkDelegate(signer, issuer, now); err != nil {
++			refused = fmt.Errorf("responder %s: %w", signer.Subject.CommonName, err)
++			continue
++		}
++		if err = checkSignerKey(signer, algorithm); err != nil {
++			refused = fmt.Errorf("responder %s: %w", signer.Subject.CommonName, err)
++			continue
++		}
++		if err = signer.CheckSignature(algorithm, signed, signature); err != nil {
++			refused = fmt.Errorf("signature of responder %s: %w", signer.Subject.CommonName, err)
++			continue
++		}
++		return nil
++	}
++	return refused
++}
++
++// responderIs tells whether the ResponderID names cert: byName, its subject;
++// byKey, the SHA-1 of its key (RFC 6960 cl. 4.2.1).
++func responderIs(id asn1.RawValue, cert *x509.Certificate) (bool, error) {
++	if id.Class != asn1.ClassContextSpecific || !id.IsCompound {
++		return false, errors.New("ResponderID not readable")
++	}
++	switch id.Tag {
++	case 1:
++		return bytes.Equal(id.Bytes, cert.RawSubject), nil
++	case 2:
++		var keyHash []byte
++		if rest, err := asn1.Unmarshal(id.Bytes, &keyHash); err != nil || len(rest) > 0 {
++			return false, errors.New("ResponderID not readable")
++		}
++		bits, err := subjectKeyBits(cert)
++		if err != nil {
++			return false, err
++		}
++		sum := sha1.Sum(bits) //nolint:gosec // RFC 6960 cl. 4.2.1
++		return bytes.Equal(keyHash, sum[:]), nil
++	default:
++		return false, errors.New("ResponderID not readable")
++	}
++}
++
++// checkDelegate checks a responder certificate of the issuer (RFC 6960
++// cl. 4.2.2.2 and 4.2.2.2.1).
++func checkDelegate(signer, issuer *x509.Certificate, now time.Time) error {
++	if !bytes.Equal(signer.RawIssuer, issuer.RawSubject) {
++		return errors.New("not issued by the CA of the certificate")
++	}
++	if err := signer.CheckSignatureFrom(issuer); err != nil {
++		return fmt.Errorf("not issued by the key of the CA: %w", err)
++	}
++	eku := false
++	for _, usage := range signer.ExtKeyUsage {
++		eku = eku || usage == x509.ExtKeyUsageOCSPSigning
++	}
++	if !eku {
++		return errors.New("without id-kp-OCSPSigning")
++	}
++	if signer.KeyUsage != 0 && signer.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
++		return errors.New("keyUsage without digitalSignature")
++	}
++	if now.Before(signer.NotBefore) || now.After(signer.NotAfter) {
++		return errors.New("outside its validity")
++	}
++	noCheck := false
++	for _, ext := range signer.Extensions {
++		noCheck = noCheck || ext.Id.Equal(oidOCSPNoCheck)
++	}
++	if !noCheck {
++		return errors.New("without id-pkix-ocsp-nocheck")
++	}
++	for _, oid := range signer.UnhandledCriticalExtensions {
++		if !oid.Equal(oidOCSPNoCheck) {
++			return fmt.Errorf("unknown critical extension %s", oid)
++		}
++	}
++	return nil
++}
++
++// checkSignerKey accepts the keys of TS 33.310 cl. 6.1b for the algorithm:
++// ECDSA on P-256 or P-384, RSA of 2048 bits or more.
++func checkSignerKey(signer *x509.Certificate, algorithm x509.SignatureAlgorithm) error {
++	switch key := signer.PublicKey.(type) {
++	case *ecdsa.PublicKey:
++		if algorithm != x509.ECDSAWithSHA256 && algorithm != x509.ECDSAWithSHA384 {
++			return fmt.Errorf("%s with an ECDSA key", algorithm)
++		}
++		if key.Curve != elliptic.P256() && key.Curve != elliptic.P384() {
++			return fmt.Errorf("ECDSA key on %s", key.Curve.Params().Name)
++		}
++	case *rsa.PublicKey:
++		if algorithm != x509.SHA256WithRSA && algorithm != x509.SHA384WithRSA {
++			return fmt.Errorf("%s with an RSA key", algorithm)
++		}
++		if key.N.BitLen() < 2048 {
++			return fmt.Errorf("RSA key of %d bits", key.N.BitLen())
++		}
++	default:
++		return fmt.Errorf("key of type %T", signer.PublicKey)
++	}
++	return nil
++}
++
++// hasStatusRequest tells whether a certificate has the TLS feature
++// status_request (RFC 7633). A TLS feature that cannot be read counts as one
++// that asks for it.
++func hasStatusRequest(cert *x509.Certificate) bool {
++	for _, ext := range cert.Extensions {
++		if !ext.Id.Equal(oidTLSFeature) {
++			continue
++		}
++		var features []int
++		if rest, err := asn1.Unmarshal(ext.Value, &features); err != nil || len(rest) > 0 {
++			return true
++		}
++		for _, feature := range features {
++			if feature == statusRequest {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/sbitls/ocsp_test.go b/sbitls/ocsp_test.go
+new file mode 100644
+index 0000000..18e1196
+--- /dev/null
++++ b/sbitls/ocsp_test.go
+@@ -0,0 +1,1180 @@
++package sbitls
++
++import (
++	"crypto"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha1" //nolint:gosec // the byKey ResponderID
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"golang.org/x/crypto/ocsp"
++)
++
++// logBuffer keeps the lines of the log; the handshakes write to it from
++// their goroutines.
++type logBuffer struct {
++	mu    sync.Mutex
++	lines []string
++}
++
++func (b *logBuffer) Infof(format string, args ...interface{}) { b.add("info", format, args...) }
++func (b *logBuffer) Warnf(format string, args ...interface{}) { b.add("warn", format, args...) }
++
++func (b *logBuffer) add(level, format string, args ...interface{}) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.lines = append(b.lines, level+": "+fmt.Sprintf(format, args...))
++}
++
++func (b *logBuffer) count(text string) int {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	n := 0
++	for _, line := range b.lines {
++		if strings.Contains(line, text) {
++			n++
++		}
++	}
++	return n
++}
++
++func (b *logBuffer) has(text string) bool { return b.count(text) > 0 }
++
++func (b *logBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return fmt.Sprintf("%q", b.lines)
++}
++
++type delegateOptions struct {
++	noEKU, noCheck, expired bool
++	rsaBits                 int            // an RSA key of this size, not ECDSA
++	curve                   elliptic.Curve // default P-384
++	issuer                  *testCA        // issues the certificate instead of the CA
++}
++
++// delegate issues an OCSP responder certificate of the CA (RFC 6960
++// cl. 4.2.2.2).
++func (ca *testCA) delegate(t *testing.T, o delegateOptions) (*x509.Certificate, crypto.Signer) {
++	t.Helper()
++	var key crypto.Signer
++	var err error
++	if o.rsaBits != 0 {
++		key, err = rsa.GenerateKey(rand.Reader, o.rsaBits)
++	} else {
++		if o.curve == nil {
++			o.curve = elliptic.P384()
++		}
++		key, err = ecdsa.GenerateKey(o.curve, rand.Reader)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{
++		SerialNumber: big.NewInt(time.Now().UnixNano()),
++		Subject:      pkix.Name{CommonName: "CA OCSP responder"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning},
++	}
++	if o.noEKU {
++		template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
++	}
++	if o.expired {
++		template.NotAfter = time.Now().Add(-time.Minute)
++	}
++	if !o.noCheck {
++		template.ExtraExtensions = []pkix.Extension{{Id: oidOCSPNoCheck, Value: []byte{0x05, 0x00}}}
++	}
++	issuer := ca
++	if o.issuer != nil {
++		issuer = o.issuer
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, issuer.cert, key.Public(), issuer.key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return cert, key
++}
++
++// responseOptions make a response, good and valid for an hour by default,
++// signed by the CA with SHA-384, for the CertID of the certificate in SHA-256.
++type responseOptions struct {
++	status       int // ocsp.Good, ocsp.Revoked or ocsp.Unknown
++	reason       int // the revocationReason of a revoked status; 0: none
++	hash         crypto.Hash
++	serial       *big.Int
++	nameHash     []byte
++	keyHash      []byte
++	thisUpdate   time.Time
++	nextUpdate   time.Time
++	noNextUpdate bool
++	delegate     *x509.Certificate
++	delegateKey  crypto.Signer
++	byKey        bool
++	responderID  *asn1.RawValue
++	algorithm    x509.SignatureAlgorithm
++	extensions   []pkix.Extension
++	singleExts   []pkix.Extension
++	badSignature bool
++	version      int
++	errorStatus  int
++}
++
++type testResponseData struct {
++	Version     int `asn1:"optional,explicit,default:0,tag:0"`
++	ResponderID asn1.RawValue
++	ProducedAt  time.Time `asn1:"generalized"`
++	Responses   []testSingleResponse
++	Extensions  []pkix.Extension `asn1:"optional,explicit,tag:1"`
++}
++
++type testSingleResponse struct {
++	CertID     testCertID
++	CertStatus asn1.RawValue
++	ThisUpdate time.Time        `asn1:"generalized"`
++	NextUpdate time.Time        `asn1:"optional,generalized,explicit,tag:0"`
++	Extensions []pkix.Extension `asn1:"optional,explicit,tag:1"`
++}
++
++type testCertID struct {
++	HashAlgorithm  pkix.AlgorithmIdentifier
++	IssuerNameHash []byte
++	IssuerKeyHash  []byte
++	SerialNumber   *big.Int
++}
++
++var testHashOIDs = map[crypto.Hash]asn1.ObjectIdentifier{
++	crypto.SHA1:   {1, 3, 14, 3, 2, 26},
++	crypto.SHA256: {2, 16, 840, 1, 101, 3, 4, 2, 1},
++	crypto.SHA384: {2, 16, 840, 1, 101, 3, 4, 2, 2},
++}
++
++var testSignatureOIDs = map[x509.SignatureAlgorithm]struct {
++	oid  asn1.ObjectIdentifier
++	hash crypto.Hash
++}{
++	x509.ECDSAWithSHA256: {asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}, crypto.SHA256},
++	x509.ECDSAWithSHA384: {asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}, crypto.SHA384},
++	x509.ECDSAWithSHA512: {asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}, crypto.SHA512},
++	x509.SHA256WithRSA:   {asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}, crypto.SHA256},
++	x509.SHA384WithRSA:   {asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 12}, crypto.SHA384},
++}
++
++// buildResponse makes the OCSPResponse of cert, with the CA of the test as
++// its issuer.
++func buildResponse(t *testing.T, ca *testCA, cert *x509.Certificate, o responseOptions) []byte {
++	t.Helper()
++	if o.errorStatus != 0 {
++		der, err := asn1.Marshal(ocspResponseMessage{ResponseStatus: asn1.Enumerated(o.errorStatus)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return der
++	}
++	now := time.Now()
++	if o.hash == 0 {
++		o.hash = crypto.SHA256
++	}
++	name, key, err := issuerHashes(ca.cert, o.hash)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if o.nameHash != nil {
++		name = o.nameHash
++	}
++	if o.keyHash != nil {
++		key = o.keyHash
++	}
++	serial := cert.SerialNumber
++	if o.serial != nil {
++		serial = o.serial
++	}
++	single := testSingleResponse{
++		CertID: testCertID{
++			HashAlgorithm:  pkix.AlgorithmIdentifier{Algorithm: testHashOIDs[o.hash], Parameters: asn1.NullRawValue},
++			IssuerNameHash: name,
++			IssuerKeyHash:  key,
++			SerialNumber:   serial,
++		},
++		CertStatus: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0},
++		ThisUpdate: now.UTC(),
++		NextUpdate: now.Add(time.Hour).UTC(),
++		Extensions: o.singleExts,
++	}
++	if !o.thisUpdate.IsZero() {
++		single.ThisUpdate = o.thisUpdate.UTC()
++	}
++	if !o.nextUpdate.IsZero() {
++		single.NextUpdate = o.nextUpdate.UTC()
++	}
++	if o.noNextUpdate {
++		single.NextUpdate = time.Time{}
++	}
++	switch o.status {
++	case ocsp.Revoked:
++		var info []byte
++		at := now.Add(-time.Minute).UTC()
++		if o.reason != 0 {
++			info, err = asn1.MarshalWithParams(struct {
++				At     time.Time       `asn1:"generalized"`
++				Reason asn1.Enumerated `asn1:"explicit,tag:0"`
++			}{at, asn1.Enumerated(o.reason)}, "tag:1")
++		} else {
++			info, err = asn1.MarshalWithParams(struct {
++				At time.Time `asn1:"generalized"`
++			}{at}, "tag:1")
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		single.CertStatus = asn1.RawValue{FullBytes: info}
++	case ocsp.Unknown:
++		single.CertStatus = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 2}
++	}
++
++	signer, signerKey := ca.cert, crypto.Signer(ca.key)
++	if o.delegate != nil {
++		signer, signerKey = o.delegate, o.delegateKey
++	}
++	id := asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: signer.RawSubject}
++	if o.byKey {
++		bits, keyErr := subjectKeyBits(signer)
++		if keyErr != nil {
++			t.Fatal(keyErr)
++		}
++		sum := sha1.Sum(bits) //nolint:gosec // RFC 6960 cl. 4.2.1
++		inner, marshalErr := asn1.Marshal(sum[:])
++		if marshalErr != nil {
++			t.Fatal(marshalErr)
++		}
++		id = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 2, IsCompound: true, Bytes: inner}
++	}
++	if o.responderID != nil {
++		id = *o.responderID
++	}
++	tbs, err := asn1.Marshal(testResponseData{
++		Version: o.version, ResponderID: id, ProducedAt: now.UTC(),
++		Responses: []testSingleResponse{single}, Extensions: o.extensions,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	algorithm := o.algorithm
++	if algorithm == 0 {
++		algorithm = x509.ECDSAWithSHA384
++		if _, ok := signerKey.(*rsa.PrivateKey); ok {
++			algorithm = x509.SHA256WithRSA
++		}
++	}
++	params := testSignatureOIDs[algorithm]
++	h := params.hash.New()
++	h.Write(tbs)
++	signature, err := signerKey.Sign(rand.Reader, h.Sum(nil), params.hash)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if o.badSignature {
++		signature[len(signature)-1] ^= 1
++	}
++	identifier := pkix.AlgorithmIdentifier{Algorithm: params.oid}
++	if _, ok := signerKey.(*rsa.PrivateKey); ok {
++		identifier.Parameters = asn1.NullRawValue
++	}
++	basic := ocspBasicResponse{
++		TBSResponseData:    asn1.RawValue{FullBytes: tbs},
++		SignatureAlgorithm: identifier,
++		Signature:          asn1.BitString{Bytes: signature, BitLength: 8 * len(signature)},
++	}
++	if o.delegate != nil {
++		basic.Certs = []asn1.RawValue{{FullBytes: o.delegate.Raw}}
++	}
++	basicDer, err := asn1.Marshal(basic)
++	if err != nil {
++		t.Fatal(err)
++	}
++	der, err := asn1.Marshal(ocspResponseMessage{
++		ResponseBytes: ocspResponseBytes{ResponseType: oidOCSPBasic, Response: basicDer},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return der
++}
++
++// TestCheckResponse runs the rules of RFC 6960 cl. 3.2 and TS 33.310
++// cl. 6.1b on responses of the test builder.
++func TestCheckResponse(t *testing.T) {
++	ca := newCA(t, "CA")
++	cert := ca.issue(t, leafOptions{serial: 7}).cert
++	delegate, delegateKey := ca.delegate(t, delegateOptions{})
++	now := time.Now()
++	withDelegate := func(o responseOptions) responseOptions {
++		o.delegate, o.delegateKey = delegate, delegateKey
++		return o
++	}
++	delegateWith := func(d delegateOptions) responseOptions {
++		cert, key := ca.delegate(t, d)
++		return responseOptions{delegate: cert, delegateKey: key}
++	}
++	// The ResponderID of the CA on a response of the delegate; the byKey of
++	// another key.
++	otherName := asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: ca.cert.RawSubject}
++	another, _ := ca.delegate(t, delegateOptions{})
++	bits, err := subjectKeyBits(another)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sum := sha1.Sum(bits) //nolint:gosec // RFC 6960 cl. 4.2.1
++	inner, err := asn1.Marshal(sum[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	otherKey := asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 2, IsCompound: true, Bytes: inner}
++	accepted := map[string]responseOptions{
++		"signed by the CA":       {},
++		"signed by a delegate":   withDelegate(responseOptions{}),
++		"delegate with byKey":    withDelegate(responseOptions{byKey: true}),
++		"CA with byKey":          {byKey: true},
++		"CertID with SHA-384":    withDelegate(responseOptions{hash: crypto.SHA384}),
++		"delegate with RSA 2048": delegateWith(delegateOptions{rsaBits: 2048}),
++		"RSA with SHA-384": func() responseOptions {
++			o := delegateWith(delegateOptions{rsaBits: 2048})
++			o.algorithm = x509.SHA384WithRSA
++			return o
++		}(),
++		"delegate on P-256":               delegateWith(delegateOptions{curve: elliptic.P256()}),
++		"ECDSA with SHA-256":              withDelegate(responseOptions{algorithm: x509.ECDSAWithSHA256}),
++		"thisUpdate within the tolerance": withDelegate(responseOptions{thisUpdate: now.Add(4 * time.Minute)}),
++		"nextUpdate within the tolerance": withDelegate(responseOptions{thisUpdate: now.Add(-time.Hour), nextUpdate: now.Add(-4 * time.Minute)}),
++		"a non-critical extension":        withDelegate(responseOptions{extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}}}}),
++		"a critical nonce":                withDelegate(responseOptions{extensions: []pkix.Extension{{Id: oidOCSPNonce, Critical: true, Value: []byte{4, 1, 9}}}}),
++	}
++	for name, o := range accepted {
++		t.Run(name, func(t *testing.T) {
++			result, err := checkOCSPResponse(buildResponse(t, ca, cert, o), cert, ca.cert, now)
++			if err != nil {
++				t.Fatalf("refused: %v", err)
++			}
++			if result.status != ocspGood {
++				t.Errorf("status %s", result.status)
++			}
++		})
++	}
++
++	statuses := map[string]struct {
++		o    responseOptions
++		want ocspStatus
++		text string
++	}{
++		"revoked with the reason":    {withDelegate(responseOptions{status: ocsp.Revoked, reason: ocsp.KeyCompromise}), ocspRevoked, ", reason keyCompromise"},
++		"revoked without the reason": {withDelegate(responseOptions{status: ocsp.Revoked}), ocspRevoked, "Z"},
++		"unknown":                    {withDelegate(responseOptions{status: ocsp.Unknown}), ocspUnknown, ""},
++	}
++	for name, c := range statuses {
++		t.Run(name, func(t *testing.T) {
++			result, err := checkOCSPResponse(buildResponse(t, ca, cert, c.o), cert, ca.cert, now)
++			if err != nil {
++				t.Fatalf("refused: %v", err)
++			}
++			if result.status != c.want {
++				t.Errorf("status %s, want %s", result.status, c.want)
++			}
++			if c.want == ocspRevoked && !strings.HasSuffix(result.revocation(), c.text) {
++				t.Errorf("revocation %q", result.revocation())
++			}
++			if c.o.reason == 0 && (result.reason != -1 || strings.Contains(result.revocation(), "reason")) {
++				t.Errorf("reason %d without a revocationReason: %q", result.reason, result.revocation())
++			}
++		})
++	}
++
++	otherCA := newCA(t, "other")
++	sameName := newCA(t, "CA")
++	refused := map[string]responseOptions{
++		"of another serial number":     withDelegate(responseOptions{serial: big.NewInt(8)}),
++		"of another issuer name":       withDelegate(responseOptions{nameHash: make([]byte, 32)}),
++		"of another issuer key":        withDelegate(responseOptions{keyHash: make([]byte, 32)}),
++		"CertID with SHA-1":            withDelegate(responseOptions{hash: crypto.SHA1}),
++		"delegate without the EKU":     delegateWith(delegateOptions{noEKU: true}),
++		"delegate of another key":      delegateWith(delegateOptions{issuer: sameName}),
++		"delegate of another CA":       delegateWith(delegateOptions{issuer: otherCA}),
++		"delegate expired":             delegateWith(delegateOptions{expired: true}),
++		"delegate without nocheck":     delegateWith(delegateOptions{noCheck: true}),
++		"delegate with RSA 1024":       delegateWith(delegateOptions{rsaBits: 1024}),
++		"delegate on P-521":            delegateWith(delegateOptions{curve: elliptic.P521()}),
++		"ECDSA with SHA-512":           withDelegate(responseOptions{algorithm: x509.ECDSAWithSHA512}),
++		"byName of another":            withDelegate(responseOptions{responderID: &otherName}),
++		"byKey of another":             withDelegate(responseOptions{responderID: &otherKey}),
++		"signature invalid":            withDelegate(responseOptions{badSignature: true}),
++		"thisUpdate in the future":     withDelegate(responseOptions{thisUpdate: now.Add(6 * time.Minute)}),
++		"nextUpdate passed":            withDelegate(responseOptions{thisUpdate: now.Add(-time.Hour), nextUpdate: now.Add(-6 * time.Minute)}),
++		"without nextUpdate":           withDelegate(responseOptions{noNextUpdate: true}),
++		"critical extension":           withDelegate(responseOptions{extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Critical: true, Value: []byte{5, 0}}}}),
++		"critical single extension":    withDelegate(responseOptions{singleExts: []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Critical: true, Value: []byte{5, 0}}}}),
++		"version 2":                    withDelegate(responseOptions{version: 1}),
++		"responder error tryLater":     {errorStatus: 3},
++		"responder error unauthorized": {errorStatus: 6},
++	}
++	for name, o := range refused {
++		t.Run(name, func(t *testing.T) {
++			if _, err := checkOCSPResponse(buildResponse(t, ca, cert, o), cert, ca.cert, now); err == nil {
++				t.Error("accepted")
++			}
++		})
++	}
++	good := buildResponse(t, ca, cert, withDelegate(responseOptions{}))
++	for name, der := range map[string][]byte{
++		"empty":         {},
++		"not DER":       []byte("not an OCSP response"),
++		"trailing data": append(append([]byte{}, good...), 0),
++		"truncated":     good[:len(good)-1],
++	} {
++		if _, err := checkOCSPResponse(der, cert, ca.cert, now); err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}
++
++// TestCheckResponseOfXCrypto reads the responses of an independent
++// implementation, x/crypto/ocsp, and checks that it reads the requests.
++func TestCheckResponseOfXCrypto(t *testing.T) {
++	ca := newCA(t, "CA")
++	cert := ca.issue(t, leafOptions{serial: 7}).cert
++	delegate, key := ca.delegate(t, delegateOptions{})
++	now := time.Now()
++	for _, c := range []struct {
++		status int
++		want   ocspStatus
++	}{{ocsp.Good, ocspGood}, {ocsp.Revoked, ocspRevoked}, {ocsp.Unknown, ocspUnknown}} {
++		der, err := ocsp.CreateResponse(ca.cert, delegate, ocsp.Response{
++			Status: c.status, SerialNumber: cert.SerialNumber, ThisUpdate: now, NextUpdate: now.Add(time.Hour),
++			RevokedAt: now.Add(-time.Minute), RevocationReason: ocsp.CessationOfOperation,
++			IssuerHash: crypto.SHA256, Certificate: delegate,
++		}, key)
++		if err != nil {
++			t.Fatal(err)
++		}
++		result, err := checkOCSPResponse(der, cert, ca.cert, now)
++		if err != nil {
++			t.Fatalf("status %d refused: %v", c.status, err)
++		}
++		if result.status != c.want {
++			t.Errorf("status %s, want %s", result.status, c.want)
++		}
++		if c.want == ocspRevoked && result.reason != ocsp.CessationOfOperation {
++			t.Errorf("reason %d", result.reason)
++		}
++	}
++	// x/crypto/ocsp uses SHA-1 when not told otherwise: refused (TS 33.310
++	// cl. 6.1b).
++	der, err := ocsp.CreateResponse(ca.cert, delegate, ocsp.Response{
++		Status: ocsp.Good, SerialNumber: cert.SerialNumber, ThisUpdate: now, NextUpdate: now.Add(time.Hour),
++		Certificate: delegate,
++	}, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = checkOCSPResponse(der, cert, ca.cert, now); err == nil {
++		t.Error("CertID with SHA-1 accepted")
++	}
++
++	request, err := ocspRequest(cert, ca.cert)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := ocsp.ParseRequest(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if parsed.HashAlgorithm != crypto.SHA256 || parsed.SerialNumber.Cmp(cert.SerialNumber) != 0 {
++		t.Errorf("request with %v, serial %v", parsed.HashAlgorithm, parsed.SerialNumber)
++	}
++	name, keyHash, err := issuerHashes(ca.cert, crypto.SHA256)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(parsed.IssuerNameHash) != string(name) || string(parsed.IssuerKeyHash) != string(keyHash) {
++		t.Error("hashes of the issuer differ")
++	}
++}
++
++// testResponder answers the OCSP requests with x/crypto/ocsp, signed by a
++// delegate of the CA: good unless the serial number has another status.
++type testResponder struct {
++	*httptest.Server
++	ca     *testCA
++	cert   *x509.Certificate
++	key    crypto.Signer
++	hits   atomic.Int32
++	fail   atomic.Bool
++	mu     sync.Mutex
++	status map[string]int
++	valid  time.Duration
++	hashes []crypto.Hash
++}
++
++func newTestResponder(t *testing.T, ca *testCA) *testResponder {
++	t.Helper()
++	r := &testResponder{ca: ca, status: map[string]int{}, valid: time.Hour}
++	r.cert, r.key = ca.delegate(t, delegateOptions{})
++	r.Server = httptest.NewServer(http.HandlerFunc(r.serve))
++	t.Cleanup(r.Close)
++	return r
++}
++
++func (r *testResponder) set(serial *big.Int, status int) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.status[serial.Text(16)] = status
++}
++
++func (r *testResponder) validity(d time.Duration) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.valid = d
++}
++
++func (r *testResponder) serve(w http.ResponseWriter, req *http.Request) {
++	r.hits.Add(1)
++	if r.fail.Load() {
++		http.Error(w, "down", http.StatusInternalServerError)
++		return
++	}
++	body, err := io.ReadAll(req.Body)
++	if err != nil || req.Method != http.MethodPost || req.Header.Get("Content-Type") != ocspContentType {
++		http.Error(w, "not an OCSP request", http.StatusBadRequest)
++		return
++	}
++	request, err := ocsp.ParseRequest(body)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadRequest)
++		return
++	}
++	r.mu.Lock()
++	status, ok := r.status[request.SerialNumber.Text(16)]
++	valid := r.valid
++	r.hashes = append(r.hashes, request.HashAlgorithm)
++	r.mu.Unlock()
++	if !ok {
++		status = ocsp.Good
++	}
++	now := time.Now()
++	der, err := ocsp.CreateResponse(r.ca.cert, r.cert, ocsp.Response{
++		Status: status, SerialNumber: request.SerialNumber, ThisUpdate: now, NextUpdate: now.Add(valid),
++		RevokedAt: now.Add(-time.Minute), RevocationReason: ocsp.KeyCompromise,
++		IssuerHash: request.HashAlgorithm, Certificate: r.cert,
++	}, r.key)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++	w.Header().Set("Content-Type", "application/ocsp-response")
++	_, _ = w.Write(der)
++}
++
++// ocspLab is a lab with an OCSP responder.
++type ocspLab struct {
++	*lab
++	responder *testResponder
++}
++
++func newOCSPLab(t *testing.T) *ocspLab {
++	t.Helper()
++	l := newLab(t)
++	return &ocspLab{lab: l, responder: newTestResponder(t, l.ca)}
++}
++
++// certificate issues a certificate with the distribution point and the
++// authority information access of the lab.
++func (l *ocspLab) certificate(t *testing.T, serial int64, id string, tlsFeature bool) leaf {
++	t.Helper()
++	return l.ca.issue(t, leafOptions{serial: serial, id: id, crl: l.crl.URL + "/ca.crl", dns: testName,
++		types: []string{"AMF"}, ocsp: l.responder.URL + "/ocsp", tlsFeature: tlsFeature})
++}
++
++// stapled returns a context of the certificate, which fetches its response.
++func (l *ocspLab) stapled(t *testing.T, cert leaf, log Logger) *Context {
++	t.Helper()
++	c, err := New(Config{Certificate: cert.certFile, Key: cert.keyFile, CA: l.ca.file, Logger: log})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(c.Close)
++	return c
++}
++
++func TestStaplerFetches(t *testing.T) {
++	saved := ocspRetry
++	ocspRetry = 100 * time.Millisecond
++	t.Cleanup(func() { ocspRetry = saved })
++
++	t.Run("first fetch and half of the validity", func(t *testing.T) {
++		l := newOCSPLab(t)
++		l.responder.validity(3 * time.Second)
++		var log logBuffer
++		c := l.stapled(t, l.certificate(t, 1, serverId, false), &log)
++		if l.responder.hits.Load() != 1 || c.Stapler().Response() == nil {
++			t.Fatalf("%d fetches at the start, response %v", l.responder.hits.Load(), c.Stapler().Response() != nil)
++		}
++		if !log.has("info: OCSP response for " + testName + " (serial 1): good, next update ") {
++			t.Errorf("log %s", &log)
++		}
++		time.Sleep(3500 * time.Millisecond)
++		if n := l.responder.hits.Load(); n < 3 {
++			t.Errorf("%d fetches in 3.5 s of responses valid for 3 s", n)
++		}
++		if c.Stapler().Response() == nil {
++			t.Error("no response after the new fetches")
++		}
++		l.responder.mu.Lock()
++		defer l.responder.mu.Unlock()
++		for _, hash := range l.responder.hashes {
++			if hash != crypto.SHA256 {
++				t.Errorf("CertID with %v", hash)
++			}
++		}
++	})
++
++	t.Run("new try after a failure", func(t *testing.T) {
++		l := newOCSPLab(t)
++		l.responder.fail.Store(true)
++		var log logBuffer
++		c := l.stapled(t, l.certificate(t, 1, serverId, false), &log)
++		if c.Stapler().Response() != nil {
++			t.Fatal("response from a responder that failed")
++		}
++		if !log.has("serving without OCSP response, next try in 100ms") {
++			t.Errorf("log %s", &log)
++		}
++		l.responder.fail.Store(false)
++		time.Sleep(300 * time.Millisecond)
++		if c.Stapler().Response() == nil {
++			t.Error("no response after the responder came back")
++		}
++	})
++
++	t.Run("expired response", func(t *testing.T) {
++		l := newOCSPLab(t)
++		l.responder.validity(2 * time.Second)
++		var log logBuffer
++		c := l.stapled(t, l.certificate(t, 1, serverId, false), &log)
++		if c.Stapler().Response() == nil {
++			t.Fatal("no response")
++		}
++		l.responder.fail.Store(true)
++		time.Sleep(2500 * time.Millisecond)
++		if c.Stapler().Response() != nil {
++			t.Error("response served after its nextUpdate")
++		}
++		if !log.has("warn: Serving without OCSP response for " + testName + ": the response expired at ") {
++			t.Errorf("log %s", &log)
++		}
++	})
++
++	t.Run("revoked response stapled with a warning", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.certificate(t, 1, serverId, false)
++		l.responder.set(cert.cert.SerialNumber, ocsp.Revoked)
++		var log logBuffer
++		c := l.stapled(t, cert, &log)
++		if c.Stapler().Response() == nil {
++			t.Error("revoked response not stapled")
++		}
++		if !log.has("warn: OCSP response for " + testName + " (serial 1): revoked") {
++			t.Errorf("log %s", &log)
++		}
++	})
++
++	t.Run("without the authority information access", func(t *testing.T) {
++		l := newOCSPLab(t)
++		var log logBuffer
++		c := l.stapled(t, l.ca.issue(t, leafOptions{crl: l.crl.URL + "/ca.crl"}), &log)
++		if c.Stapler().Response() != nil || l.responder.hits.Load() != 0 || log.has("OCSP") {
++			t.Errorf("fetch without the authority information access: %s", &log)
++		}
++	})
++
++	t.Run("issuer not known", func(t *testing.T) {
++		l := newOCSPLab(t)
++		var log logBuffer
++		cert := l.certificate(t, 1, clientId, false)
++		pair, err := tls.LoadX509KeyPair(cert.certFile, cert.keyFile)
++		if err != nil {
++			t.Fatal(err)
++		}
++		other := newCA(t, "other")
++		c, err := New(Config{KeyPair: &pair, CA: other.file, Logger: &log})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c.Close()
++		if c.Stapler().Response() != nil || !log.has("its issuer is not known") {
++			t.Errorf("log %s", &log)
++		}
++		if _, err = New(Config{KeyPair: &pair, CA: other.file, Issuer: other.file}); err == nil {
++			t.Error("Issuer that did not issue the certificate accepted")
++		}
++		c2, err := New(Config{KeyPair: &pair, CA: other.file, Issuer: l.ca.file})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c2.Close()
++		if c2.Stapler().Response() == nil {
++			t.Error("no response with Issuer")
++		}
++	})
++}
++
++// serveNF starts a server as the NFs do: ConfigureServer, then ServeTLS with
++// the files of the certificate.
++func serveNF(t *testing.T, c *Context, cert leaf, handler http.Handler) string {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if handler == nil {
++		handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
++	}
++	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
++	c.ConfigureServer(server)
++	go func() { _ = server.ServeTLS(ln, cert.certFile, cert.keyFile) }()
++	t.Cleanup(func() { _ = server.Close() })
++	return ln.Addr().String()
++}
++
++// TestStaplerCallbacks: the callbacks of tls.Config give the certificate with
++// the response; the client one, none to a server of another CA.
++func TestStaplerCallbacks(t *testing.T) {
++	l := newOCSPLab(t)
++	cert := l.certificate(t, 1, serverId, false)
++	pair, err := tls.LoadX509KeyPair(cert.certFile, cert.keyFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := NewStapler(pair, l.ca.cert, nil)
++	defer s.Close()
++	got, err := s.GetCertificate(&tls.ClientHelloInfo{})
++	if err != nil || len(got.OCSPStaple) == 0 || len(got.Certificate) == 0 {
++		t.Fatalf("server certificate without the response: %v", err)
++	}
++	request := func(ca *x509.Certificate) *tls.CertificateRequestInfo {
++		return &tls.CertificateRequestInfo{
++			AcceptableCAs: [][]byte{ca.RawSubject}, Version: tls.VersionTLS13,
++			SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
++		}
++	}
++	if got, err = s.GetClientCertificate(request(l.ca.cert)); err != nil || len(got.OCSPStaple) == 0 {
++		t.Errorf("client certificate without the response: %v", err)
++	}
++	if got, err = s.GetClientCertificate(request(newCA(t, "other").cert)); err != nil || len(got.Certificate) != 0 {
++		t.Errorf("client certificate to a server of another CA: %v", err)
++	}
++}
++
++func TestServerStaples(t *testing.T) {
++	l := newOCSPLab(t)
++	cert := l.certificate(t, 1, serverId, true)
++	addr := serveNF(t, l.stapled(t, cert, nil), cert, nil)
++	client := l.context(t, clientId, 2)
++	host, _, err := net.SplitHostPort(addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
++		for _, name := range []string{testName, host} {
++			cfg := client.ClientTLSConfig()
++			cfg.ServerName, cfg.MaxVersion = name, version
++			cfg.NextProtos = []string{"h2", "http/1.1"}
++			conn, err := tls.Dial("tcp", addr, cfg)
++			if err != nil {
++				t.Fatalf("version %x, name %s: %v", version, name, err)
++			}
++			state := conn.ConnectionState()
++			_ = conn.Close()
++			if len(state.OCSPResponse) == 0 {
++				t.Errorf("version %x, name %s: no response stapled", version, name)
++			}
++			if state.Version != version || state.NegotiatedProtocol != "h2" {
++				t.Errorf("version %x, protocol %q", state.Version, state.NegotiatedProtocol)
++			}
++		}
++	}
++
++	// HTTP/2 and the resumption of the session, with the response.
++	cache := tls.NewLRUClientSessionCache(4)
++	for i := range 2 {
++		cfg := client.ClientTLSConfig()
++		cfg.ServerName, cfg.ClientSessionCache = testName, cache
++		transport := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true}
++		resp, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Get("https://" + addr + "/")
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _ = io.ReadAll(resp.Body)
++		_ = resp.Body.Close()
++		transport.CloseIdleConnections()
++		if resp.ProtoMajor != 2 || len(resp.TLS.OCSPResponse) == 0 || resp.TLS.DidResume != (i == 1) {
++			t.Errorf("request %d: HTTP/%d, response %d octets, resumed %v", i, resp.ProtoMajor,
++				len(resp.TLS.OCSPResponse), resp.TLS.DidResume)
++		}
++	}
++}
++
++func TestServerProtocols(t *testing.T) {
++	var http1 http.Protocols
++	http1.SetHTTP1(true)
++	for name, c := range map[string]struct {
++		server *http.Server
++		want   string
++	}{
++		"default":           {&http.Server{}, "[h2 http/1.1]"},
++		"HTTP/2 turned off": {&http.Server{TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}, "[http/1.1]"},
++		"only HTTP/1":       {&http.Server{Protocols: &http1}, "[http/1.1]"},
++	} {
++		if got := fmt.Sprint(serverProtocols(c.server)); got != c.want {
++			t.Errorf("%s: %s", name, got)
++		}
++	}
++}
++
++// TestClientStaples sends the response of the client in TLS 1.3 (RFC 8446
++// cl. 4.4.2.1); TLS 1.2 has none.
++func TestClientStaples(t *testing.T) {
++	l := newOCSPLab(t)
++	var serverLog logBuffer
++	seen := make(chan int, 4)
++	serverCert := l.certificate(t, 1, serverId, false)
++	server, err := New(Config{Certificate: serverCert.certFile, Key: serverCert.keyFile, CA: l.ca.file, Logger: &serverLog})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(server.Close)
++	addr := serveNF(t, server, serverCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		seen <- len(r.TLS.OCSPResponse)
++		_, _ = io.WriteString(w, "ok")
++	}))
++	clientCert := l.certificate(t, 2, clientId, false)
++	client := l.stapled(t, clientCert, nil)
++	for _, version := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
++		cfg := client.ClientTLSConfig()
++		cfg.ServerName, cfg.MaxVersion = testName, version
++		transport := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true}
++		resp, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Get("https://" + addr + "/")
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = resp.Body.Close()
++		transport.CloseIdleConnections()
++		n := <-seen
++		if version == tls.VersionTLS13 && n == 0 {
++			t.Error("TLS 1.3: no response of the client")
++		}
++		if version == tls.VersionTLS12 && n != 0 {
++			t.Error("TLS 1.2: a response of the client")
++		}
++	}
++	if !serverLog.has("info: TLS peer " + testName + ": OCSP good") {
++		t.Errorf("log %s", &serverLog)
++	}
++
++	// The client revoked by its response, with a CRL without it.
++	revoked := l.certificate(t, 3, clientId, false)
++	l.responder.set(revoked.cert.SerialNumber, ocsp.Revoked)
++	bad := l.stapled(t, revoked, nil)
++	cfg := bad.ClientTLSConfig()
++	cfg.ServerName = testName
++	conn, err := tls.Dial("tcp", addr, cfg)
++	if err == nil {
++		_, err = conn.Read(make([]byte, 1))
++		_ = conn.Close()
++	}
++	if err == nil {
++		t.Error("client revoked by its response accepted")
++	}
++	time.Sleep(100 * time.Millisecond)
++	if !serverLog.has("revoked by OCSP response (at ") {
++		t.Errorf("log %s", &serverLog)
++	}
++}
++
++// staticServer serves a TLS handshake with a fixed response, or with one only
++// in the first handshake.
++func staticServer(t *testing.T, cert leaf, response []byte, once bool) string {
++	t.Helper()
++	pair, err := tls.LoadX509KeyPair(cert.certFile, cert.keyFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var handshakes atomic.Int32
++	cfg := profile()
++	cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
++		c := pair
++		if !once || handshakes.Add(1) == 1 {
++			c.OCSPStaple = response
++		}
++		return &c, nil
++	}
++	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				_ = conn.(*tls.Conn).Handshake()
++				_ = conn.Close()
++			}()
++		}
++	}()
++	return ln.Addr().String()
++}
++
++// dial makes a handshake with the configuration of the client of c.
++func dial(c *Context, addr string, cache tls.ClientSessionCache) (tls.ConnectionState, error) {
++	cfg := c.ClientTLSConfig()
++	cfg.ServerName, cfg.ClientSessionCache, cfg.MaxVersion = testName, cache, tls.VersionTLS12
++	conn, err := tls.Dial("tcp", addr, cfg)
++	if err != nil {
++		return tls.ConnectionState{}, err
++	}
++	defer conn.Close() //nolint:errcheck
++	return conn.ConnectionState(), nil
++}
++
++func TestClientChecksResponse(t *testing.T) {
++	newClient := func(t *testing.T, l *ocspLab, log Logger) *Context {
++		cert := l.ca.issue(t, leafOptions{serial: 2, id: clientId, crl: l.crl.URL + "/ca.crl", dns: testName})
++		c, err := New(Config{Certificate: cert.certFile, Key: cert.keyFile, CA: l.ca.file, Logger: log})
++		if err != nil {
++			t.Fatal(err)
++		}
++		// Without the CRL in memory: the hits show when it is fetched.
++		c.crls = newCrlStore(c.log)
++		return c
++	}
++
++	t.Run("good dispenses the CRL", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.certificate(t, 1, serverId, true)
++		addr := staticServer(t, cert, buildResponse(t, l.ca, cert.cert, responseOptions{}), false)
++		var log logBuffer
++		c := newClient(t, l, &log)
++		l.crl.Close()
++		if _, err := dial(c, addr, nil); err != nil {
++			t.Errorf("good response refused without the CRL: %v", err)
++		}
++		if !log.has("info: TLS peer " + testName + ": OCSP good") {
++			t.Errorf("log %s", &log)
++		}
++	})
++
++	t.Run("revoked refuses", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.certificate(t, 1, serverId, false)
++		addr := staticServer(t, cert, buildResponse(t, l.ca, cert.cert, responseOptions{status: ocsp.Revoked, reason: ocsp.KeyCompromise}), false)
++		_, err := dial(newClient(t, l, nil), addr, nil)
++		if err == nil || !strings.Contains(err.Error(), "revoked by OCSP response (at ") ||
++			!strings.Contains(err.Error(), "reason keyCompromise") {
++			t.Errorf("error %v", err)
++		}
++	})
++
++	t.Run("unknown and invalid go to the CRL", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.certificate(t, 1, serverId, false)
++		for name, response := range map[string][]byte{
++			"unknown": buildResponse(t, l.ca, cert.cert, responseOptions{status: ocsp.Unknown}),
++			"invalid": buildResponse(t, l.ca, cert.cert, responseOptions{serial: big.NewInt(99)}),
++		} {
++			var log logBuffer
++			c := newClient(t, l, &log)
++			before := l.crl.hits.Load()
++			if _, err := dial(c, staticServer(t, cert, response, false), nil); err != nil {
++				t.Errorf("%s: refused with a valid CRL: %v", name, err)
++			}
++			if l.crl.hits.Load() == before {
++				t.Errorf("%s: the CRL was not fetched", name)
++			}
++			if name == "invalid" && !log.has("warn: TLS peer "+testName+": OCSP response invalid (no SingleResponse for the certificate); checking the CRL") {
++				t.Errorf("log %s", &log)
++			}
++		}
++	})
++
++	t.Run("TLS feature", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.certificate(t, 1, serverId, true)
++		for name, response := range map[string][]byte{
++			"without response": nil,
++			"unknown":          buildResponse(t, l.ca, cert.cert, responseOptions{status: ocsp.Unknown}),
++			"invalid":          buildResponse(t, l.ca, cert.cert, responseOptions{badSignature: true}),
++		} {
++			_, err := dial(newClient(t, l, nil), staticServer(t, cert, response, false), nil)
++			if err == nil || !strings.Contains(err.Error(), "no good OCSP response from a server with the TLS feature status_request") {
++				t.Errorf("%s: error %v", name, err)
++			}
++		}
++		// Without the extension, no response goes to the CRL.
++		plain := l.certificate(t, 2, serverId, false)
++		if _, err := dial(newClient(t, l, nil), staticServer(t, plain, nil, false), nil); err != nil {
++			t.Errorf("server without the TLS feature and without response refused: %v", err)
++		}
++	})
++
++	t.Run("distribution point still mandatory", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.ca.issue(t, leafOptions{serial: 1, id: serverId, dns: testName, ocsp: l.responder.URL + "/ocsp"})
++		addr := staticServer(t, cert, buildResponse(t, l.ca, cert.cert, responseOptions{}), false)
++		_, err := dial(newClient(t, l, nil), addr, nil)
++		if err == nil || !strings.Contains(err.Error(), "without an HTTP CRL distribution point") {
++			t.Errorf("error %v", err)
++		}
++	})
++
++	t.Run("resumption checks the response again", func(t *testing.T) {
++		l := newOCSPLab(t)
++		cert := l.certificate(t, 1, serverId, false)
++		// Within the tolerance of the nextUpdate for 2 s.
++		response := buildResponse(t, l.ca, cert.cert, responseOptions{
++			thisUpdate: time.Now().Add(-time.Hour), nextUpdate: time.Now().Add(-clockSkew + 2*time.Second),
++		})
++		addr := staticServer(t, cert, response, true)
++		var log logBuffer
++		c := newClient(t, l, &log)
++		cache := tls.NewLRUClientSessionCache(4)
++		before := l.crl.hits.Load()
++		if _, err := dial(c, addr, cache); err != nil {
++			t.Fatal(err)
++		}
++		if l.crl.hits.Load() != before {
++			t.Error("the CRL fetched with a good response")
++		}
++		time.Sleep(2500 * time.Millisecond)
++		state, err := dial(c, addr, cache)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !state.DidResume || l.crl.hits.Load() == before {
++			t.Errorf("resumed %v, the CRL fetched %v", state.DidResume, l.crl.hits.Load() != before)
++		}
++		if !log.has("OCSP response invalid (nextUpdate ") {
++			t.Errorf("log %s", &log)
++		}
++	})
++}
++
++// TestApiInvokers: for the CA of the API invokers with a CRL of a maximum age,
++// a good response does not replace the CRL (TS 33.122 cl. 6.8 steps 8 and 9);
++// without its CRL, only revoked refuses.
++func TestApiInvokers(t *testing.T) {
++	l := newLab(t)
++	invokers := newCA(t, "invokers")
++	invokerCrl := newCrlServer(t, invokers.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)))
++	responder := newTestResponder(t, invokers)
++	cert := l.ca.issue(t, leafOptions{serial: 1, id: serverId, crl: l.crl.URL + "/ca.crl", dns: testName})
++	invoker := invokers.issue(t, leafOptions{serial: 7, id: clientId, crl: invokerCrl.URL + "/invokers.crl",
++		ocsp: responder.URL + "/ocsp"})
++	pair, err := tls.LoadX509KeyPair(invoker.certFile, invoker.keyFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// The AF: the certificate of the API invoker, of the CA of the CCF.
++	client, err := New(Config{KeyPair: &pair, CA: l.ca.file, Issuer: invokers.file})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(client.Close)
++	if client.Stapler().Response() == nil {
++		t.Fatal("the API invoker has no response")
++	}
++
++	strict, err := New(Config{Certificate: cert.certFile, Key: cert.keyFile, CA: l.ca.file,
++		ExtraClientCA: invokers.file, ExtraClientCrlMaxAge: 30 * time.Millisecond})
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := serveNF(t, strict, cert, nil)
++	if _, err = call(client, addr, testName); err != nil {
++		t.Fatalf("API invoker refused: %v", err)
++	}
++	invokerCrl.body.Store(invokers.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour), invoker.cert))
++	time.Sleep(50 * time.Millisecond)
++	if _, err = call(client, addr, testName); err == nil {
++		t.Error("API invoker revoked in the CRL accepted with a good response")
++	}
++
++	noCrl, err := New(Config{Certificate: cert.certFile, Key: cert.keyFile, CA: l.ca.file,
++		ExtraClientCA: invokers.file, ExtraClientCANoCrl: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr = serveNF(t, noCrl, cert, nil)
++	if _, err = call(client, addr, testName); err != nil {
++		t.Errorf("API invoker refused without its CRL: %v", err)
++	}
++	responder.set(invoker.cert.SerialNumber, ocsp.Revoked)
++	revoked, err := New(Config{KeyPair: &pair, CA: l.ca.file, Issuer: invokers.file})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(revoked.Close)
++	if _, err = call(revoked, addr, testName); err == nil {
++		t.Error("API invoker revoked by its response accepted without its CRL")
++	}
++}
++
++// TestCrlCheckerResponse: the checker of CAPIF-1e and of the notifications
++// uses the response, and the TLS feature only for a server.
++func TestCrlCheckerResponse(t *testing.T) {
++	l := newOCSPLab(t)
++	cert := l.certificate(t, 1, serverId, true)
++	state := func(response []byte) tls.ConnectionState {
++		return tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert.cert, l.ca.cert}}, OCSPResponse: response}
++	}
++	checker := NewCrlChecker(nil)
++	if err := checker.VerifyServer(state(nil)); err == nil {
++		t.Error("server with the TLS feature accepted without response")
++	}
++	if err := checker.VerifyClient(state(nil)); err != nil {
++		t.Errorf("client with the TLS feature refused without response: %v", err)
++	}
++	if err := checker.VerifyServer(state(buildResponse(t, l.ca, cert.cert, responseOptions{}))); err != nil {
++		t.Errorf("server with a good response refused: %v", err)
++	}
++	revoked := buildResponse(t, l.ca, cert.cert, responseOptions{status: ocsp.Revoked})
++	for name, verify := range map[string]func(tls.ConnectionState) error{
++		"server": checker.VerifyServer, "client": checker.VerifyClient,
++	} {
++		if err := verify(state(revoked)); err == nil {
++			t.Errorf("%s revoked by its response accepted", name)
++		}
++	}
++}
+diff --git a/sbitls/sbitls.go b/sbitls/sbitls.go
+index 4688d34..46f86f3 100644
+--- a/sbitls/sbitls.go
++++ b/sbitls/sbitls.go
+@@ -2,11 +2,14 @@
+ // authenticated, with the certificates of the SBA profile of TS 33.310
+ // cl. 6.1.3c and the TLS profile of TS 33.210 cl. 6.2, restricted by RFC 9113
+ // (TS 33.501 cl. 13.1.0). crypto/tls checks the chain, the validity and the
+-// name of the peer; this package adds the check of the CRL (TS 33.310
+-// cl. 6.3.1) and reads the NF instance ID and the NF types of a certificate.
++// name of the peer; this package adds the check of the revocation (TS 33.310
++// cl. 6.3.1), by the stapled OCSP response (RFC 6960) and by the CRL, staples
++// the OCSP response of the own certificate (TS 33.310 cl. 6.1b), and reads
++// the NF instance ID and the NF types of a certificate.
+ package sbitls
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"crypto/tls"
+ 	"crypto/x509"
+@@ -49,6 +52,10 @@ type Config struct {
+ 	KeyPair *tls.Certificate
+ 	// CA is the PEM file with the CA certificates of the peers.
+ 	CA string
++	// Issuer is the PEM file with the certificate of the issuer of KeyPair,
++	// when it is not in CA: the CertID of the OCSP request and the check of
++	// the response need it.
++	Issuer string
+ 	// NfInstanceId, when not empty, has to be the NF instance ID of the
+ 	// certificate.
+ 	NfInstanceId string
+@@ -69,6 +76,7 @@ type Config struct {
+ type Context struct {
+ 	keyPair        tls.Certificate
+ 	leaf           *x509.Certificate
++	stapler        *Stapler
+ 	roots          *x509.CertPool
+ 	clientCAs      *x509.CertPool
+ 	extraIssuers   []*x509.Certificate
+@@ -171,9 +179,46 @@ func New(cfg Config) (*Context, error) {
+ 			c.log.Warnf("CRL %s not available: %v", uri, err)
+ 		}
+ 	}
++	issuer, err := issuerOf(c.leaf, cas, cfg.Issuer)
++	if err != nil {
++		return nil, err
++	}
++	c.stapler = NewStapler(c.keyPair, issuer, c.log)
+ 	return c, nil
+ }
+ 
++// issuerOf finds the issuer of the own certificate: in the PEM file issuer,
++// when given, else among the CAs, by the subject and the signature. Without
++// it, nil: there is no OCSP request.
++func issuerOf(leaf *x509.Certificate, cas []*x509.Certificate, issuer string) (*x509.Certificate, error) {
++	if issuer != "" {
++		certs, err := readCAs(issuer)
++		if err != nil {
++			return nil, err
++		}
++		cas = certs
++	}
++	for _, ca := range cas {
++		if bytes.Equal(leaf.RawIssuer, ca.RawSubject) && leaf.CheckSignatureFrom(ca) == nil {
++			return ca, nil
++		}
++	}
++	if issuer != "" {
++		return nil, fmt.Errorf("own certificate not issued by %s", issuer)
++	}
++	return nil, nil
++}
++
++// Stapler returns the stapler of the own certificate.
++func (c *Context) Stapler() *Stapler {
++	return c.stapler
++}
++
++// Close stops the fetches of the OCSP response of the own certificate.
++func (c *Context) Close() {
++	c.stapler.Close()
++}
++
+ // Init makes the configuration the one of the process: of the client of the
+ // openapi package, of the servers of ConfigureServer, and of the default HTTP
+ // transport, that some consumers of the NFs use.
+@@ -225,7 +270,7 @@ func (c *Context) NfTypes() []string {
+ 
+ // profile is the TLS profile of both ends (TS 33.210 cl. 6.2): TLS 1.3 and
+ // 1.2, and in TLS 1.2 only ECDHE with AEAD. The list has the suites that
+-// RFC 9113 cl. 9.2.2 requires. No OCSP stapling: revocation is by CRL.
++// RFC 9113 cl. 9.2.2 requires.
+ func profile() *tls.Config {
+ 	return &tls.Config{
+ 		MinVersion: tls.VersionTLS12,
+@@ -242,46 +287,75 @@ func profile() *tls.Config {
+ }
+ 
+ // ClientTLSConfig is the configuration of a TLS client: the certificate of the
+-// NF, the check of the server by the CAs and by the name of the URI, the SNI
+-// when the URI has a name, and the check of the CRL.
++// NF, with the OCSP response of the moment (TS 33.210 cl. 6.2.3; RFC 8446
++// cl. 4.4.2.1, in TLS 1.3), the check of the server by the CAs and by the
++// name of the URI, the SNI when the URI has a name, and the check of the
++// revocation.
+ func (c *Context) ClientTLSConfig() *tls.Config {
+ 	cfg := profile()
+-	cfg.Certificates = []tls.Certificate{c.keyPair}
++	cfg.GetClientCertificate = c.stapler.GetClientCertificate
+ 	cfg.RootCAs = c.roots
+-	cfg.VerifyConnection = c.verifyPeer
++	cfg.VerifyConnection = c.verifyServer
+ 	return cfg
+ }
+ 
+ // ServerTLSConfig is the configuration of a TLS server: the client certificate
+ // is required in the handshake (TS 33.210 cl. 6.2.2: HTTP/2 servers do not ask
+-// for it later) and checked by the CAs and the CRL.
++// for it later) and checked by the CAs and the revocation. The certificate of
++// the NF goes with the OCSP response of the moment (TS 33.210 cl. 6.2.2;
++// RFC 6066 cl. 8): GetConfigForClient gives each handshake a configuration
++// with it, also to a server that ServeTLS gives the certificate files, whose
++// GetCertificate crypto/tls only calls with an SNI. That configuration takes
++// the NextProtos of this one at the moment of the handshake.
+ func (c *Context) ServerTLSConfig() *tls.Config {
+ 	cfg := profile()
+ 	cfg.Certificates = []tls.Certificate{c.keyPair}
+ 	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+ 	cfg.ClientCAs = c.clientCAs
+-	cfg.VerifyConnection = c.verifyPeer
++	cfg.VerifyConnection = c.verifyClient
++	cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
++		handshake := profile()
++		handshake.Certificates = []tls.Certificate{*c.stapler.Certificate()}
++		handshake.ClientAuth = tls.RequireAndVerifyClientCert
++		handshake.ClientCAs = c.clientCAs
++		handshake.VerifyConnection = c.verifyClient
++		handshake.NextProtos = cfg.NextProtos
++		return handshake, nil
++	}
+ 	return cfg
+ }
+ 
++// verifyServer checks the server, at the client.
++func (c *Context) verifyServer(state tls.ConnectionState) error {
++	return c.verifyPeer(state, true)
++}
++
++// verifyClient checks the client, at the server.
++func (c *Context) verifyClient(state tls.ConnectionState) error {
++	return c.verifyPeer(state, false)
++}
++
+ // verifyPeer runs in every handshake, also a resumed one, after crypto/tls has
+ // checked the chain: the result is not kept beyond the connection
+ // (TS 33.310 cl. 6.3.1).
+-func (c *Context) verifyPeer(state tls.ConnectionState) error {
++func (c *Context) verifyPeer(state tls.ConnectionState, server bool) error {
+ 	if len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) < 2 {
+ 		return errors.New("peer certificate without a verified chain")
+ 	}
+ 	peer, issuer := state.VerifiedChains[0][0], state.VerifiedChains[0][1]
+-	var maxAge time.Duration
++	var policy revocationPolicy
+ 	for _, ca := range c.extraIssuers {
+ 		if ca.Equal(issuer) {
+-			if c.extraNoCrl {
+-				return nil
+-			}
+-			maxAge = c.extraCrlMaxAge
++			policy.noCrl = c.extraNoCrl
++			policy.crlMaxAge = c.extraCrlMaxAge
++			// The CA of the API invokers revokes at any moment, and the
++			// AEF tears down their sessions at once (TS 33.122 cl. 6.8
++			// steps 8 and 9): a good response, valid for an hour, does not
++			// replace the CRL of a maximum age.
++			policy.crlAlways = c.extraCrlMaxAge != 0
+ 		}
+ 	}
+-	return c.crls.check(peer, issuer, maxAge)
++	return c.crls.checkPeer(peer, issuer, state.OCSPResponse, server, policy)
+ }
+ 
+ // VerifyTokenSigner checks the certificate that signs the access tokens of the
+@@ -353,10 +427,33 @@ func ConfigureServer(server *http.Server) {
+ 
+ // ConfigureServer gives a server this configuration.
+ func (c *Context) ConfigureServer(server *http.Server) {
+-	server.TLSConfig = c.ServerTLSConfig()
++	cfg := c.ServerTLSConfig()
++	cfg.NextProtos = serverProtocols(server)
++	server.TLSConfig = cfg
+ 	server.ErrorLog = log.New(handshakeLog{c.log}, "", 0)
+ }
+ 
++// serverProtocols returns the ALPN protocols that ServeTLS of net/http puts
++// in its copy of the configuration of server (adjustNextProtos, Go 1.26.2):
++// h2, unless the server turned HTTP/2 off, and http/1.1. The configuration of
++// each handshake needs them.
++func serverProtocols(server *http.Server) []string {
++	h1, h2 := true, true
++	if server.Protocols != nil {
++		h1, h2 = server.Protocols.HTTP1(), server.Protocols.HTTP2()
++	} else if server.TLSNextProto != nil {
++		_, h2 = server.TLSNextProto["h2"]
++	}
++	var protocols []string
++	if h2 {
++		protocols = append(protocols, "h2")
++	}
++	if h1 {
++		protocols = append(protocols, "http/1.1")
++	}
++	return protocols
++}
++
+ var handshakeError = regexp.MustCompile(`^http: TLS handshake error from (\S+): (.*)$`)
+ 
+ type handshakeLog struct {
+diff --git a/sbitls/sbitls_test.go b/sbitls/sbitls_test.go
+index 2e09c22..392965f 100644
+--- a/sbitls/sbitls_test.go
++++ b/sbitls/sbitls_test.go
+@@ -75,6 +75,10 @@ type leafOptions struct {
+ 	dns     string
+ 	types   []string
+ 	expired bool
++	// ocsp is the URI of the OCSP responder of the authority information
++	// access; tlsFeature adds the TLS feature status_request (RFC 7633).
++	ocsp       string
++	tlsFeature bool
+ }
+ 
+ type leaf struct {
+@@ -127,6 +131,13 @@ func (ca *testCA) issue(t *testing.T, o leafOptions) leaf {
+ 	if len(o.types) > 0 {
+ 		template.ExtraExtensions = []pkix.Extension{nfTypesExtension(o.types)}
+ 	}
++	if o.ocsp != "" {
++		template.OCSPServer = []string{o.ocsp}
++	}
++	if o.tlsFeature {
++		template.ExtraExtensions = append(template.ExtraExtensions,
++			pkix.Extension{Id: oidTLSFeature, Value: []byte{0x30, 0x03, 0x02, 0x01, statusRequest}})
++	}
+ 	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -662,18 +673,22 @@ func TestCrlChecker(t *testing.T) {
+ 		return tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, l.ca.cert}}}
+ 	}
+ 	checker := NewCrlChecker(nil)
+-	if err := checker.VerifyConnection(state(cert.cert)); err != nil {
+-		t.Errorf("valid certificate refused: %v", err)
+-	}
+-	if err := checker.VerifyConnection(tls.ConnectionState{}); err == nil {
+-		t.Error("a connection without a verified chain accepted")
++	for name, verify := range map[string]func(tls.ConnectionState) error{
++		"server": checker.VerifyServer, "client": checker.VerifyClient,
++	} {
++		if err := verify(state(cert.cert)); err != nil {
++			t.Errorf("%s: valid certificate refused: %v", name, err)
++		}
++		if err := verify(tls.ConnectionState{}); err == nil {
++			t.Errorf("%s: a connection without a verified chain accepted", name)
++		}
+ 	}
+ 	noPoint := l.ca.issue(t, leafOptions{serial: 2, id: serverId, dns: testName})
+-	if err := checker.VerifyConnection(state(noPoint.cert)); err == nil {
++	if err := checker.VerifyServer(state(noPoint.cert)); err == nil {
+ 		t.Error("a certificate without a distribution point accepted")
+ 	}
+ 	l.crl.body.Store(l.ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour), cert.cert))
+-	if err := NewCrlChecker(nil).VerifyConnection(state(cert.cert)); err == nil {
++	if err := NewCrlChecker(nil).VerifyServer(state(cert.cert)); err == nil {
+ 		t.Error("a revoked certificate accepted")
+ 	}
+ }
+diff --git a/sbitls/staple.go b/sbitls/staple.go
+new file mode 100644
+index 0000000..4dadaf4
+--- /dev/null
++++ b/sbitls/staple.go
+@@ -0,0 +1,237 @@
++package sbitls
++
++import (
++	"bytes"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	ocspTimeout     = 2 * time.Second
++	ocspMaxSize     = 16 << 10
++	ocspContentType = "application/ocsp-request"
++)
++
++// ocspRetry is the wait before a new fetch after a failed one.
++var ocspRetry = time.Minute
++
++// Stapler keeps the OCSP response of a certificate, fetched from the
++// responder of its authority information access, for the server and the
++// client of the process to send it in the handshake: the CertificateStatus of
++// TLS 1.2 (RFC 6066 cl. 8) and the CertificateEntry of TLS 1.3 (RFC 8446
++// cl. 4.4.2.1). One fetch per certificate serves both.
++type Stapler struct {
++	keyPair tls.Certificate
++	issuer  *x509.Certificate
++	uri     string
++	client  *http.Client
++	log     Logger
++
++	mu       sync.Mutex
++	response []byte
++	result   *ocspResult
++	timer    *time.Timer
++	closed   bool
++	warned   bool // the expiry of the response is in the log
++}
++
++// ocspURI is the first HTTP URI of the OCSP responder of the authority
++// information access of a certificate (RFC 5280 cl. 4.2.2.1).
++func ocspURI(cert *x509.Certificate) string {
++	for _, uri := range cert.OCSPServer {
++		if strings.HasPrefix(uri, "http://") {
++			return uri
++		}
++	}
++	return ""
++}
++
++// NewStapler fetches the response of the certificate of keyPair, issued by
++// issuer, and keeps it up to date: a new fetch at half of the validity of the
++// response, and after a failure every minute. The first fetch waits at most
++// 2 s; without a response the certificate goes without one. A certificate
++// without the URI of a responder has nothing to fetch.
++func NewStapler(keyPair tls.Certificate, issuer *x509.Certificate, log Logger) *Stapler {
++	if log == nil {
++		log = discard{}
++	}
++	s := &Stapler{keyPair: keyPair, issuer: issuer, log: log}
++	if s.keyPair.Leaf == nil && len(s.keyPair.Certificate) > 0 {
++		leaf, err := x509.ParseCertificate(s.keyPair.Certificate[0])
++		if err != nil {
++			return s
++		}
++		s.keyPair.Leaf = leaf
++	}
++	if s.keyPair.Leaf == nil {
++		return s
++	}
++	if s.uri = ocspURI(s.keyPair.Leaf); s.uri == "" {
++		return s
++	}
++	if issuer == nil {
++		log.Warnf("Serving without OCSP response for %s: its issuer is not known", certName(s.keyPair.Leaf))
++		s.uri = ""
++		return s
++	}
++	s.client = &http.Client{
++		Timeout:   ocspTimeout,
++		Transport: &http.Transport{DisableKeepAlives: true},
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		},
++	}
++	s.refresh()
++	return s
++}
++
++// Certificate returns the certificate with the response of the moment, or
++// without one when there is none within its nextUpdate.
++func (s *Stapler) Certificate() *tls.Certificate {
++	keyPair := s.keyPair
++	keyPair.OCSPStaple = s.Response()
++	return &keyPair
++}
++
++// GetCertificate is the tls.Config.GetCertificate of a server: the
++// certificate with the response of the moment. Without Certificates in the
++// configuration, crypto/tls calls it in every handshake.
++func (s *Stapler) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
++	return s.Certificate(), nil
++}
++
++// GetClientCertificate is the tls.Config.GetClientCertificate of a client:
++// the certificate with the response of the moment, which crypto/tls sends in
++// TLS 1.3 (RFC 8446 cl. 4.4.2.1). As with Certificates, no certificate for a
++// server that does not accept its issuer.
++func (s *Stapler) GetClientCertificate(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
++	cert := s.Certificate()
++	if request.SupportsCertificate(cert) != nil {
++		return new(tls.Certificate), nil
++	}
++	return cert, nil
++}
++
++// Response returns the response of the moment, nil when there is none within
++// its nextUpdate.
++func (s *Stapler) Response() []byte {
++	if s == nil {
++		return nil
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.result == nil {
++		return nil
++	}
++	if !time.Now().Before(s.result.nextUpdate) {
++		if !s.warned {
++			s.log.Warnf("Serving without OCSP response for %s: the response expired at %s", certName(s.keyPair.Leaf),
++				s.result.nextUpdate.UTC().Format(time.RFC3339))
++			s.warned = true
++		}
++		return nil
++	}
++	return s.response
++}
++
++// Close stops the fetches.
++func (s *Stapler) Close() {
++	if s == nil {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.closed = true
++	if s.timer != nil {
++		s.timer.Stop()
++	}
++}
++
++// refresh fetches the response and schedules the next fetch.
++func (s *Stapler) refresh() {
++	der, result, err := s.fetch()
++	now := time.Now()
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed {
++		return
++	}
++	name := certName(s.keyPair.Leaf)
++	serial := s.keyPair.Leaf.SerialNumber.Text(16)
++	wait := ocspRetry
++	if err != nil {
++		if s.result != nil && now.Before(s.result.nextUpdate) {
++			s.log.Warnf("OCSP response for %s not fetched again from %s: %v; next try in %s", name, s.uri, err, wait)
++		} else {
++			s.log.Warnf("OCSP response for %s not fetched from %s: %v; serving without OCSP response, next try in %s",
++				name, s.uri, err, wait)
++		}
++	} else {
++		s.response, s.result, s.warned = der, result, false
++		next := result.nextUpdate.UTC().Format(time.RFC3339)
++		if result.status == ocspGood {
++			s.log.Infof("OCSP response for %s (serial %s): %s, next update %s", name, serial, result.status, next)
++		} else {
++			s.log.Warnf("OCSP response for %s (serial %s): %s, next update %s", name, serial, result.status, next)
++		}
++		// A new fetch at half of the validity of the response.
++		wait = result.thisUpdate.Add(result.nextUpdate.Sub(result.thisUpdate) / 2).Sub(now)
++		if wait <= 0 {
++			wait = ocspRetry
++		}
++	}
++	s.timer = time.AfterFunc(wait, s.refresh)
++}
++
++// fetch asks the responder by POST (RFC 6960 Annex A.1) and checks the
++// response by the rules of a peer, against the issuer of the certificate: only
++// a valid response, within its nextUpdate, is kept.
++func (s *Stapler) fetch() ([]byte, *ocspResult, error) {
++	request, err := ocspRequest(s.keyPair.Leaf, s.issuer)
++	if err != nil {
++		return nil, nil, err
++	}
++	rsp, err := s.client.Post(s.uri, ocspContentType, bytes.NewReader(request))
++	if err != nil {
++		return nil, nil, err
++	}
++	defer rsp.Body.Close() //nolint:errcheck
++	if rsp.StatusCode != http.StatusOK {
++		return nil, nil, fmt.Errorf("status %d", rsp.StatusCode)
++	}
++	der, err := io.ReadAll(io.LimitReader(rsp.Body, ocspMaxSize+1))
++	if err != nil {
++		return nil, nil, err
++	}
++	if len(der) > ocspMaxSize {
++		return nil, nil, fmt.Errorf("larger than %d octets", ocspMaxSize)
++	}
++	now := time.Now()
++	result, err := checkOCSPResponse(der, s.keyPair.Leaf, s.issuer, now)
++	if err != nil {
++		return nil, nil, err
++	}
++	if !now.Before(result.nextUpdate) {
++		return nil, nil, errors.New("response past its nextUpdate")
++	}
++	return der, result, nil
++}
++
++// certName names a certificate in the log: its first DNS name, else its
++// common name.
++func certName(cert *x509.Certificate) string {
++	if cert == nil {
++		return "the certificate"
++	}
++	if len(cert.DNSNames) > 0 {
++		return cert.DNSNames[0]
++	}
++	return cert.Subject.CommonName
++}

@@ -75,6 +75,9 @@ func Init(cfg *factory.Config) error {
 	self = c
 	logger.AkmaLog.Infof("Routing Indicators %v; K_AF lifetime %s; AF_IDs authorized by local policy: %v",
 		c.RoutingIndicators, c.KafLifetime, c.AfPolicy.AfIds())
+	if ids := c.AfPolicy.GpsiAfIds(); len(ids) > 0 {
+		logger.AkmaLog.Infof("AF_IDs given the GPSI of the UE, with AKMA_GPSI_Support: %v", ids)
+	}
 	if ids := c.NefPolicy.AfIds(); len(ids) > 0 {
 		logger.AkmaLog.Infof("AF_IDs accepted from a NEF: %v", ids)
 	}
@@ -163,6 +166,9 @@ func (c *AANFContext) nfService() models.NrfNfManagementNfService {
 		}},
 		Scheme:          c.UriScheme,
 		NfServiceStatus: models.NfServiceStatus_REGISTERED,
+		// TS 29.500 cl. 6.6.2: "a NF instance should register all the
+		// features it supports to the NRF".
+		SupportedFeatures: factory.AanfSupportedFeatures,
 		IpEndPoints: []models.IpEndPoint{{
 			Ipv4Address: c.RegisterIPv4,
 			Transport:   models.NrfNfManagementTransportProtocol_TCP,
@@ -310,16 +316,28 @@ func nfInstanceId(s string) (string, error) {
 // cl. 13.1.0), so that an AF cannot obtain the K_AF of another AF_ID.
 type AfPolicy struct {
 	instances map[string]map[string]struct{}
+	// ueId is the identity of the UE given to each AF_ID (TS 33.535
+	// cl. 6.2.1 step 8): factory.UeIdSupi or factory.UeIdGpsi.
+	ueId map[string]string
 }
 
 // NewAfPolicy builds the policy from the configuration.
 func NewAfPolicy(afs []factory.AuthorizedAf) (*AfPolicy, error) {
-	p := &AfPolicy{instances: make(map[string]map[string]struct{})}
+	p := &AfPolicy{instances: make(map[string]map[string]struct{}), ueId: make(map[string]string)}
 	for i, af := range afs {
 		id, err := afid.Parse(af.AfId)
 		if err != nil {
 			return nil, fmt.Errorf("akma.authorizedAfs[%d]: %w", i, err)
 		}
+		ueId := af.UeId
+		if ueId == "" {
+			ueId = factory.UeIdSupi
+		}
+		if prev, ok := p.ueId[id.Transport()]; ok && prev != ueId {
+			return nil, fmt.Errorf("akma.authorizedAfs[%d]: ueId %s, and %s in an earlier entry of %s",
+				i, ueId, prev, id.Transport())
+		}
+		p.ueId[id.Transport()] = ueId
 		set := p.instances[id.Transport()]
 		if set == nil {
 			set = make(map[string]struct{})
@@ -356,6 +374,24 @@ func (p *AfPolicy) Listed(id afid.AfID) bool {
 func (p *AfPolicy) Authorize(id afid.AfID, instance string) bool {
 	_, ok := p.instances[id.Transport()][instance]
 	return ok
+}
+
+// Gpsi reports whether the local policy gives the AF with id the GPSI of the
+// UE, and not the SUPI (TS 33.535 cl. 6.2.1 steps 3 and 8).
+func (p *AfPolicy) Gpsi(id afid.AfID) bool {
+	return p.ueId[id.Transport()] == factory.UeIdGpsi
+}
+
+// GpsiAfIds returns the AF_IDs given the GPSI, in transport form, sorted.
+func (p *AfPolicy) GpsiAfIds() []string {
+	var ids []string
+	for id, ueId := range p.ueId {
+		if ueId == factory.UeIdGpsi {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // NefPolicy is the local policy for the K_AF requests that a NEF relays for

@@ -13,12 +13,22 @@
 #       of the CCF, the identity of the certificates in the access tokens and
 #       in the policies, the profiles
 #       of the certificates, and the seed tool against a server of OpenSSL;
-#       the Retrieve Key Request of the NRF, an old NEF profile that does not
-#       block a token (F27) and the FQDN required with https (F24)
-#   R2  registration; A-KID of the UE = AUSF = AAnF; Ua* from the UE
-#   R2k AKMA key service of the ME: K_AF only to the application of the AF_ID
+#       the OCSP responder and the OCSP stapling (OC01 to OC11, with the
+#       checks of the AF machine at sync point OC); the directory of the
+#       revocation service and the CRLs fetched there (LD04 to LD06, with
+#       LD01 to LD03 of the AF machine at sync point OC); the Retrieve Key
+#       Request of the NRF, an old NEF profile that does not block a token
+#       (F27) and the FQDN required with https (F24)
+#   R2  registration; A-KID of the UE = AUSF = AAnF; Ua* from the UE; the
+#       User-Agent and 3gpp-Sbi-NF-Peer-Info of the AF at the AAnF
+#   R2k AKMA key service of the ME: K_AF only to the application of the AF_ID;
+#       the FQDN in NFKC (TS 33.220 B.2.1.2)
 #   R2t Ua* from the UE over the TLS profiles: K.2 in TLS 1.3 and 1.2, PSK
-#       TLS 1.3 and 1.2, each resumed on a second connection
+#       TLS 1.3 and 1.2, each resumed on a second connection; on K.2, the
+#       OCSP response of the AF (OC14), and a revoked certificate of the AF
+#       over the PDU session, against servers of OpenSSL on the AF machine
+#       (OC15)
+#       -> sync K2 (those servers)
 #   R2d Ua* from the UE over the DTLS profiles, CoAP inside: DTLS 1.3 and
 #       1.2, each resumed on a second association
 #   R2o Ua* from the UE over OSCORE: POST /akma, requests protected with the
@@ -68,9 +78,15 @@ aanf="$(sed -n 's/^ *bindingIPv4: *\([0-9.]*\).*/\1/p' "$f5/config/aanfcfg.yaml"
 # Its name and apiRoot: sbi.fqdn of its configuration
 aanf_name="$(sed -n 's/^ *fqdn: *\([^ #]*\).*/\1/p' "$f5/config/aanfcfg.yaml" | head -1)"
 aanf_uri="https://$aanf_name:${aanf##*:}"
+# Its NF instance ID: nfInstanceId of its configuration
+aanf_nf="$(sed -n 's/^  nfInstanceId: *\([0-9a-f-]*\).*/\1/p' "$f5/config/aanfcfg.yaml" | head -1)"
 # Where the service of the CRL listens
 crl="$(sed -n 's/^ *bindingIPv4: *\([0-9.]*\).*/\1/p' "$f5/config/crlcfg.yaml" | head -1):$(
     sed -n 's/^ *port: *\([0-9]*\).*/\1/p' "$f5/config/crlcfg.yaml" | head -1)"
+# Where its directory listens, by LDAPv3: ldapPort of its configuration
+ldap="${crl%:*}:$(sed -n 's/^ *ldapPort: *\([0-9]*\).*/\1/p' "$f5/config/crlcfg.yaml" | head -1)"
+# The directory of the CA of K.2, on the AF machine: ldapPort of its configuration
+k2_ldap="$af_ip:$(sed -n 's/^ *ldapPort: *\([0-9]*\).*/\1/p' "$repo/af/config/crlcfg.yaml" | head -1)"
 # Where the CCF listens for the API invokers: capif1e of its configuration
 ccf="$(sed -n '/^  capif1e:/,/^  [a-z]/s/^ *bindingIPv4: *\([0-9.]*\).*/\1/p' "$f5/config/ccfcfg.yaml" | head -1):$(
     sed -n '/^  capif1e:/,/^  [a-z]/s/^ *port: *\([0-9]*\).*/\1/p' "$f5/config/ccfcfg.yaml" | head -1)"
@@ -125,13 +141,17 @@ sync_point() {
 
 # sba_pki <crl|check>: make-sba-certs.sh on the certificates of the SBI
 sba_pki() { "$repo/free5gc/scripts/make-sba-certs.sh" "$sba" "$entities" "$1" >"$run/sba-$1.out" 2>&1; }
-# seed_against <certificate> <key> <name of the outputs>: the seed tool, a client
-# of the SBI, against a server of OpenSSL with that certificate, at the name of
-# the AAnF.
+# seed_against <certificate> <key> <name of the outputs> [OCSP response]: the
+# seed tool, a client of the SBI, against a server of OpenSSL with that
+# certificate, at the name of the AAnF. With an OCSP response in DER, the
+# server sends it to a client that asks for it (RFC 6066 cl. 8); without, it
+# logs the name of the SNI (a second context for that name, the same
+# certificate).
 seed_against() {
-    local pid
-    timeout 15 openssl s_server -accept "${aanf%:*}:8097" -cert "$1" -key "$2" -cert2 "$1" -key2 "$2" \
-        -servername "$aanf_name" -www -naccept 1 >"$run/s-server-$3.out" 2>&1 </dev/null &
+    local pid opts=(-cert2 "$1" -key2 "$2" -servername "$aanf_name")
+    [ -n "${4:-}" ] && opts=(-status_file "$4")
+    timeout 15 openssl s_server -accept "${aanf%:*}:8097" -cert "$1" -key "$2" "${opts[@]}" \
+        -www -naccept 1 >"$run/s-server-$3.out" 2>&1 </dev/null &
     pid=$!
     sleep 1
     "$seed" retrieve --aanf "https://$aanf_name:8097" --af-id "$fqdn.FF00000001" --akid none >"$run/s-seed-$3.out" 2>&1
@@ -144,6 +164,48 @@ other_ca_certificate() {
     openssl req -new -key "$sba/other-ca.key" -subj "/CN=$aanf_name" 2>/dev/null |
         openssl x509 -req -CA "$sba/other-ca-ca.pem" -CAkey "$sba/other-ca-ca.key" -set_serial 1 -days 1 \
             -extfile "$run/s-other-ca.ext" -out "$run/s-other-ca.pem" 2>/dev/null
+}
+
+# ocsp_response <certificate> <output>: the OCSP response of a certificate of
+# the operator CA, in DER, from the responder of its AIA (RFC 6960): a SHA-256
+# CertID, without nonce.
+ocsp_response() {
+    openssl ocsp -sha256 -no_nonce -issuer "$sba/sba-ca.pem" -cert "$1" -url "$ocsp_url" -respout "$2" \
+        >/dev/null 2>&1
+}
+# stapled <host:port> <name> <client certificate> <key>: OpenSSL as client with
+# the status_request (RFC 6066 cl. 8), in TLS 1.3 and 1.2, with the name in the
+# SNI and without SNI: a successful response, good, in each handshake.
+stapled() {
+    local v sni out bad=""
+    for v in -tls1_3 -tls1_2; do
+        for sni in "-servername $2" -noservername; do
+            # shellcheck disable=SC2086 # the option and its value
+            out="$(timeout 10 openssl s_client -connect "$1" $sni "$v" -status -cert "$3" -key "$4" </dev/null 2>&1)"
+            grep -q 'OCSP Response Status: successful' <<<"$out" && grep -q 'Cert Status: good' <<<"$out" ||
+                bad+=" ${v#-}/${sni%% *}"
+        done
+    done
+    [ -z "$bad" ] || { echo "-- $1 without a good response:$bad"; return 1; }
+}
+# responder_profile <certificate> <CN> <CA>: the certificate of an OCSP
+# responder (RFC 6960 cl. 4.2.2.2): issued by the CA, P-384 with ECDSA and
+# SHA-384, the key usage critical with digitalSignature only, the EKU
+# OCSPSigning only, the id-pkix-ocsp-nocheck NULL and not critical, no other
+# critical extension, and no SAN, CRL distribution point or AIA.
+responder_profile() {
+    local text asn
+    text="$(openssl x509 -in "$1" -noout -text -nameopt multiline)" || return 1
+    asn="$(openssl x509 -in "$1" -outform DER | openssl asn1parse -inform DER)"
+    openssl verify -CAfile "$3" "$1" >/dev/null 2>&1 &&
+        grep -q "commonName *= $2\$" <<<"$text" &&
+        grep -q 'ASN1 OID: secp384r1' <<<"$text" &&
+        grep -q 'Signature Algorithm: ecdsa-with-SHA384' <<<"$text" &&
+        [ "$(grep -A1 'X509v3 Key Usage: critical' <<<"$text" | tail -1 | sed 's/^ *//; s/ *$//')" = 'Digital Signature' ] &&
+        [ "$(grep -A1 'X509v3 Extended Key Usage' <<<"$text" | tail -1 | sed 's/^ *//; s/ *$//')" = 'OCSP Signing' ] &&
+        grep -A1 ':OCSP No Check' <<<"$asn" | grep -q 'OCTET STRING.*\[HEX DUMP\]:0500$' &&
+        ! grep -qE 'Subject Alternative Name|CRL Distribution|Authority Information Access' <<<"$text" &&
+        [ -z "$(grep -E ': critical$' <<<"$text" | grep -v 'X509v3 Key Usage: critical')" ]
 }
 
 ue_akid() { grep -ao 'AKMA key material derived, A-KID\[[^]]*\]' "$run/ue.log" | tail -1 | sed 's/.*A-KID\[//; s/\]$//'; }
@@ -223,15 +285,27 @@ f5log="$f5/$(sed -n 's/^log path: \.\///p' "$run/run.out" | head -1)free5gc.log"
 setstate FREE5GC_LOG "$f5log"
 check R1.crl "service of the CRL up on $crl (TS 33.310 cl. 7.1)" \
     wait_for "$f5log" "msg=\"Start CRL service (http, listen on $crl)\" CAT=\"Main\" NF=\"CRL\"" 10
+check R1.ldap "its directory up on $ldap, by LDAPv3 (TS 33.310 cl. 6.1a)" \
+    wait_for "$f5log" "msg=\"LDAP directory (ldap, listen on $ldap)" 10
 check R1.free5gc "free5GC up with the AAnF registered at the NRF" \
     wait_for "$f5log" "msg=\"Start SBI server (listen on $aanf)\" CAT=\"SBI\" NF=\"AANF\"" 90
 check R1.ccf "CCF up, CAPIF-1e over HTTPS on $ccf" \
     wait_for "$f5log" "msg=\"Start CAPIF-1e server (https, listen on $ccf)\" CAT=\"SBI\" NF=\"CCF\"" 30
 check R1.nef-published "the NEF published 3gpp-akma at the CCF (TS 29.222 cl. 5.3.2.2)" \
     wait_for "$f5log" "3gpp-akma published at the CCF as" 30
+# After the publication, the NEF subscribes to the offboarding and to the
+# revocation of its API invokers (TS 29.222 cl. 5.4.2.2; TS 33.122 cl. 6.8
+# step 8), with Enhanced_event_report, which names them (TS 29.222
+# table 8.3.6-1).
+check CP21.nef "the NEF subscribed at the CCF to API_INVOKER_OFFBOARDED and API_INVOKER_AUTHORIZATION_REVOKED" \
+    wait_for "$f5log" "Subscribed at the CCF to API_INVOKER_OFFBOARDED, API_INVOKER_AUTHORIZATION_REVOKED as" 30
+check CP21.ccf "the CCF created the subscription of nef-aef to the two events, with Enhanced_event_report (features 4)" \
+    wait_for "$f5log" "of nef-aef created: API_INVOKER_OFFBOARDED, API_INVOKER_AUTHORIZATION_REVOKED, features 4" 10
 # The enrolment information of the AF machine (TS 33.122 cl. 6.1 step 1): the
 # CA of the CCF and an onboarding credential valid for the run.
 cp "$f5/cert/ccf-ca.pem" "$run/ccf-ca.pem"
+# The certificate of the access tokens, for the check of their x5t#S256 (H02).
+cp "$f5/cert/ccf-token.pem" "$run/ccf-token.pem"
 "$f5/bin/ccf" credential -c "$f5/config/ccfcfg.yaml" --profile af1-external --validity 2h \
     >"$run/af1-external.jwt" 2>"$run/ccf-credential.out"
 check R1.credential "onboarding credential of the profile af1-external issued" test -s "$run/af1-external.jwt"
@@ -251,6 +325,175 @@ python3 -I "$repo/af/scripts/negative/sbi_tls.py" "$entities" "$sba" seed-af fre
     nrf amf smf udr pcf udm nssf ausf chf nef aanf ccf-internal | tee -a "$results"
 python3 -I "$repo/af/scripts/negative/sbi_token.py" "$entities" "$sba" | tee -a "$results"
 check S05 "every certificate matches its profile (TS 33.310 cl. 6.1.3c.3, 6.1.4a, 6.1.3a)" sba_pki check
+
+# The directory of the revocation service, by LDAPv3 (TS 33.310 cl. 6.1a;
+# RFC 4523), in the certificates and in the logs; the AF machine queries it
+# with the clients of OpenLDAP at sync point OC (LD01 to LD03).
+# LD04: one CRL distribution point, with the ldap:// name of the entry of the
+# CA and then the http:// name, each a different mechanism to obtain the same
+# CRL (RFC 5280 cl. 4.2.1.13; RFC 4516).
+crl_point() { # <certificate> <CA> <name of the CRL at the service>
+    local names dn
+    names="$(openssl x509 -in "$1" -noout -text | awk '/X509v3 CRL Distribution Points:/ { on = 1; next }
+        on && NF > 0 { match($0, /^ */); if (RLENGTH < 16) on = 0 }
+        on && NF > 0 { sub(/^ +/, ""); sub(/ +$/, ""); print }')"
+    dn="$(openssl x509 -in "$2" -noout -subject -nameopt RFC2253 | sed 's/^subject= *//; s/ /%20/g')"
+    [ "$names" = "$(printf 'Full Name:\nURI:ldap://%s/%s?certificateRevocationList;binary\nURI:http://%s/%s' \
+        "$ldap" "$dn" "$crl" "$3")" ] || { echo "-- $1: $(tr '\n' ' ' <<<"$names")"; return 1; }
+}
+check LD04.nf "the certificate of the NRF: one CRL distribution point, with the ldap:// name of the entry of the operator CA and then the http:// name" \
+    crl_point "$sba/nrf.pem" "$sba/sba-ca.pem" sba-ca.crl
+check LD04.ccf "the certificate of CAPIF-1e, ccf.pem: one CRL distribution point, with the ldap:// name of the entry of the CA of the CCF and then the http:// name" \
+    crl_point "$f5/cert/ccf.pem" "$f5/cert/ccf-ca.pem" ccf-ca.crl
+# LD05: each NF of this run, the AAnF and the CCF fetched the CRL of the
+# operator CA by the ldap:// name at their start, without falling back to
+# HTTP. The NEF fetches the one of the CA of the CCF with the first API
+# invoker (group CP of the AF machine).
+sba_cn="$(openssl x509 -in "$sba/sba-ca.pem" -noout -subject -nameopt multiline | sed -n 's/^ *commonName *= *//p')"
+fetched_by_ldap() {
+    local nf missing=""
+    for nf in $(awk '$1 == "nf" && $2 != "bsf" { print $3 }' "$entities") CCF; do
+        grep -aF "CRL of $sba_cn fetched from ldap://$ldap/" "$f5log" | grep -qF "NF=\"$nf\"" || missing+=" $nf"
+    done
+    [ -z "$missing" ] || echo "-- without the CRL from the directory:$missing"
+    [ -z "$missing" ] && ! grep -aqF "CRL of $sba_cn not fetched from ldap://" "$f5log"
+}
+check LD05 "every NF of the run, the NEF, the AAnF and the CCF fetched the CRL of the operator CA from the directory at their start: CRL of $sba_cn fetched from the ldap:// name, no fall back to HTTP" \
+    fetched_by_ldap
+
+# The OCSP responder of the revocation service and the OCSP stapling (TS 33.310
+# cl. 6.1b; RFC 6960; RFC 6066 cl. 8; RFC 8446 cl. 4.4.2.1), with OpenSSL and
+# curl, independent of the Go code. First the checks of the AF machine, from
+# outside: OC01, OC03, OC04, and OC08 on CAPIF-1e and CAPIF-5.
+ocsp_url="$(openssl x509 -in "$sba/af1.pem" -noout -ocsp_uri)"
+sync_point OC
+# OC02: a GET with the request in base64 and percent-encoding (RFC 6960
+# Appendix A.1), for certificates of two CAs.
+ocsp_get() {
+    local reqs=(-sha256 -no_nonce -issuer "$sba/sba-ca.pem" -cert "$sba/af1.pem" -cert "$sba/revoked.pem"
+        -issuer "$sba/other-ca-ca.pem" -cert "$sba/other-ca.pem") path
+    openssl ocsp "${reqs[@]}" -reqout "$run/oc02.req" >/dev/null 2>&1 || return 1
+    path="$(base64 -w0 "$run/oc02.req" | python3 -I -c 'import sys, urllib.parse
+print(urllib.parse.quote(sys.stdin.read(), safe=""))')"
+    curl -sS --max-time 10 -D "$run/oc02.headers" -o "$run/oc02.der" "$ocsp_url/$path" || return 1
+    openssl ocsp "${reqs[@]}" -respin "$run/oc02.der" -noverify >"$run/oc02.out" 2>&1
+    grep -qi '^content-type: application/ocsp-response' "$run/oc02.headers" &&
+        [ "$(awk '/: (good|revoked|unknown)$/ { printf "%s ", $NF }' "$run/oc02.out")" = "good revoked unknown " ] &&
+        grep -q 'Reason: keyCompromise' "$run/oc02.out"
+}
+check OC02 "GET of the OCSP responder by curl, the request in base64 with percent-encoding: good, revoked (keyCompromise) and unknown; application/ocsp-response (RFC 6960 Appendix A.1)" \
+    ocsp_get
+# OC05: the AIA and the TLS feature of the certificates of the two CAs.
+check OC05.sba "the certificates of the operator CA: the OCSP responder in the AIA of the TLS entities but the token signer and no-crldp, the TLS feature status_request only in the roles nf and ccf, the responder sba-ocsp (TS 33.310 cl. 6.1b; RFC 7633)" \
+    sba_pki check
+ccf_certificates() {
+    [ "$(openssl x509 -in "$f5/cert/ccf.pem" -noout -ocsp_uri)" = "$ocsp_url" ] &&
+        ! openssl x509 -in "$f5/cert/ccf.pem" -noout -text | grep -q 'TLS Feature' &&
+        ! openssl x509 -in "$f5/cert/ccf-token.pem" -noout -text | grep -q 'Authority Information Access' &&
+        responder_profile "$f5/cert/ccf-ocsp.pem" "CAPIF core function test CA OCSP responder" "$f5/cert/ccf-ca.pem"
+}
+check OC05.ccf "the certificates of the CA of the CCF: ccf.pem with the OCSP responder in its AIA and without the TLS feature, ccf-token.pem without AIA, the responder ccf-ocsp (RFC 6960 cl. 4.2.2.2)" \
+    ccf_certificates
+# OC07, OC08: the response stapled by each server of this host. The names of
+# the loop are its own: fqdn is the one of the AF.
+while read -r nf nf_fqdn nf_addr; do
+    check "OC07.$nf" "$nf_fqdn: the OCSP response stapled, good, in TLS 1.3 and 1.2, with and without SNI (RFC 6066 cl. 8; RFC 8446 cl. 4.4.2.1)" \
+        stapled "$nf_addr" "$nf_fqdn" "$sba/seed-af.pem" "$sba/seed-af.key"
+done < <(awk '$1 == "nf" && $2 != "bsf" && $2 != "aanf" { print $2, $4, $5 ":" $6 }' "$entities")
+check OC08.aanf "the AAnF: the OCSP response stapled, good, in TLS 1.3 and 1.2, with and without SNI" \
+    stapled "$aanf" "$aanf_name" "$sba/seed-af.pem" "$sba/seed-af.key"
+check OC08.nef "the NEF on CAPIF-2e: the OCSP response stapled, good, in TLS 1.3 and 1.2, with and without SNI" \
+    stapled "$(awk '$1 == "nf" && $2 == "nef" { print $5 ":" $6 }' "$entities")" \
+    "$(awk '$1 == "nf" && $2 == "nef" { print $4 }' "$entities")" "$sba/seed-af.pem" "$sba/seed-af.key"
+check OC08.capif34 "the CCF on CAPIF-3/4: the OCSP response stapled, good, in TLS 1.3 and 1.2, with and without SNI" \
+    stapled "$(awk '$1 == "ccf" { print $5 ":" $6; exit }' "$entities")" \
+    "$(awk '$1 == "ccf" { print $4; exit }' "$entities")" "$sba/seed-af.pem" "$sba/seed-af.key"
+# OC09: the seed tool, client of the SBI, against OpenSSL with the response of
+# -status_file (RFC 6960 cl. 3.2; RFC 7633 cl. 4.3.3).
+ocsp_response "$sba/revoked-aanf.pem" "$run/oc09-revoked.der"
+ocsp_response "$sba/aanf.pem" "$run/oc09-good.der"
+seed_against "$sba/revoked-aanf.pem" "$sba/revoked-aanf.key" oc09-revoked "$run/oc09-revoked.der"
+check OC09.response "the seed refuses a server whose stapled response is revoked" \
+    grep -q 'revoked by OCSP response (at .*, reason keyCompromise)' "$run/s-seed-oc09-revoked.out"
+seed_against "$sba/revoked-aanf.pem" "$sba/revoked-aanf.key" oc09-crl
+check OC09.crl "the seed refuses the same server without a response, by the CRL (TS 33.310 cl. 6.3.1)" \
+    grep -Eq 'certificate [0-9a-f]+ revoked$' "$run/s-seed-oc09-crl.out"
+seed_against "$sba/aanf.pem" "$sba/aanf.key" oc09-feature
+check OC09.feature "the seed refuses aanf.pem, with the TLS feature status_request, without a response (RFC 7633 cl. 4.3.3)" \
+    grep -q 'no good OCSP response from a server with the TLS feature status_request' "$run/s-seed-oc09-feature.out"
+seed_against "$sba/aanf.pem" "$sba/aanf.key" oc09-good "$run/oc09-good.der"
+check OC09.good "the seed accepts aanf.pem with a good response: the TLS goes on (control)" \
+    bash -c 'grep -qF "TLS peer $2: OCSP good" "$1" && ! grep -qE "tls: |x509: |revoked by OCSP|revoked$|status_request" "$1"' _ \
+    "$run/s-seed-oc09-good.out" "$aanf_name"
+# OC10: the response of the client, in TLS 1.3 (RFC 8446 cl. 4.4.2.1): the seed
+# with the revoked certificate fetches its response and sends it.
+refusals="$(count "$f5log" "revoked by OCSP response")"
+"$seed" retrieve --cert "$sba/revoked.pem" --aanf "$aanf_uri" --af-id "$fqdn.FF00000001" --akid none \
+    >"$run/oc10-seed.out" 2>&1
+aanf_refused() {
+    wait_more "$f5log" "revoked by OCSP response" "$refusals" 10 &&
+        grep -aF "revoked by OCSP response" "$f5log" | tail -1 | grep -qF 'NF="AANF"' &&
+        ! grep -q 'AAnF answered' "$run/oc10-seed.out"
+}
+check OC10.revoked "the AAnF refuses the client certificate revoked by the response the client sends in TLS 1.3" \
+    aanf_refused
+# OC11: the revocation service stopped: the servers keep their responses and
+# the CRL they fetched (TS 33.310 cl. 6.1b and 6.3.1); then it starts again.
+pkill -INT -x crl
+for ((i = 0; i < 15; i++)); do pgrep -x crl >/dev/null || break; sleep 1; done
+check OC11.stopped "revocation service stopped" bash -c '! pgrep -x crl >/dev/null'
+check OC11.nrf "without the service, the NRF still staples its response: good" \
+    stapled "$(awk '$1 == "nf" && $2 == "nrf" { print $5 ":" $6 }' "$entities")" \
+    "$(awk '$1 == "nf" && $2 == "nrf" { print $4 }' "$entities")" "$sba/seed-af.pem" "$sba/seed-af.key"
+"$seed" retrieve --aanf "$aanf_uri" --af-id "$fqdn.FF00000001" --akid none >"$run/oc11-seed.out" 2>&1
+check OC11.seed "without the service, the seed at the AAnF: accepted, by the response the AAnF had and by the CRL it had fetched" \
+    bash -c 'grep -q "AAnF answered" "$1" && grep -qF "TLS peer $2: OCSP good" "$1"' _ "$run/oc11-seed.out" "$aanf_name"
+started="$(count "$f5log" "msg=\"Start CRL service (http, listen on $crl)\"")"
+./bin/crl -c ./config/crlcfg.yaml -l "$f5log" >>"$run/crl-restart.out" 2>&1 </dev/null &
+crl_back() {
+    wait_more "$f5log" "msg=\"Start CRL service (http, listen on $crl)\"" "$started" 15 &&
+        openssl ocsp -sha256 -no_nonce -issuer "$sba/sba-ca.pem" -cert "$sba/af1.pem" -url "$ocsp_url" -noverify \
+            2>/dev/null | grep -q ': good$'
+}
+check OC11.back "the revocation service started again answers: af1 good" crl_back
+# LD06: the reader goes to the http:// name when the directory fails, and
+# refuses without a CRL (TS 33.310 cl. 6.3.1): the seed, with revoked-aanf
+# without a response, with the revocation service started again without the
+# directory (ldapPort 0), then stopped; then the service back, with it.
+crl_stop() {
+    local i
+    pkill -INT -x crl
+    for ((i = 0; i < 15; i++)); do pgrep -x crl >/dev/null || break; sleep 1; done
+    ! pgrep -x crl >/dev/null
+}
+crl_start() { # <configuration>
+    local started
+    started="$(count "$f5log" "msg=\"Start CRL service (http, listen on $crl)\"")"
+    ./bin/crl -c "$1" -l "$f5log" >>"$run/crl-restart.out" 2>&1 </dev/null &
+    wait_more "$f5log" "msg=\"Start CRL service (http, listen on $crl)\"" "$started" 15
+}
+sed 's/^\( *ldapPort:\).*/\1 0/' ./config/crlcfg.yaml >"$run/crlcfg-no-ldap.yaml"
+crl_without_ldap() {
+    grep -q '^ *ldapPort: 0$' "$run/crlcfg-no-ldap.yaml" && crl_stop && crl_start "$run/crlcfg-no-ldap.yaml" &&
+        [ "$(count "$f5log" "msg=\"LDAP directory (ldap, listen on $ldap)")" -eq "$1" ]
+}
+check LD06.no-ldap "the revocation service started again without its directory (ldapPort 0)" \
+    crl_without_ldap "$(count "$f5log" "msg=\"LDAP directory (ldap, listen on $ldap)")"
+seed_against "$sba/revoked-aanf.pem" "$sba/revoked-aanf.key" ld06-http
+check LD06.http "without the directory, the seed refuses revoked-aanf without a response, by the CRL fetched from the http:// name after the ldap:// one failed" \
+    bash -c 'grep -qF "CRL of $2 not fetched from ldap://" "$1" && grep -qF "CRL of $2 fetched from http://" "$1" &&
+        grep -Eq "certificate [0-9a-f]+ revoked$" "$1"' _ "$run/s-seed-ld06-http.out" "$sba_cn"
+crl_stop
+seed_against "$sba/revoked-aanf.pem" "$sba/revoked-aanf.key" ld06-none
+check LD06.none "without the revocation service, the seed refuses revoked-aanf without a response: no CRL by either name" \
+    grep -Eq "refused: CRL of $sba_cn not available: ldap://[^ ]+: .*; http://" "$run/s-seed-ld06-none.out"
+started="$(count "$f5log" "msg=\"LDAP directory (ldap, listen on $ldap)")"
+crl_start ./config/crlcfg.yaml
+seed_against "$sba/revoked-aanf.pem" "$sba/revoked-aanf.key" ld06-back
+check LD06.back "the revocation service back, with its directory: the seed fetches the CRL from the ldap:// name and refuses revoked-aanf" \
+    bash -c '[ "$(grep -acF "msg=\"LDAP directory (ldap, listen on $4)" "$3")" -gt "$5" ] &&
+        grep -qF "CRL of $2 fetched from ldap://$4/" "$1" && grep -Eq "certificate [0-9a-f]+ revoked$" "$1"' _ \
+    "$run/s-seed-ld06-back.out" "$sba_cn" "$f5log" "$ldap" "$started"
 seed_against "$sba/udm.pem" "$sba/udm.key" udm
 check S08.name "the client refuses the certificate of the UDM at the name of the AAnF (TS 33.310 cl. 6.1.3c.3)" \
     grep -q "certificate is valid for" "$run/s-seed-udm.out"
@@ -259,6 +502,8 @@ seed_against "$run/s-other-ca.pem" "$sba/other-ca.key" other-ca
 check S08.ca "the client refuses a server certificate of another CA, with the right name (TS 33.310 cl. 6.1.3c.3)" \
     grep -q "unknown authority" "$run/s-seed-other-ca.out"
 seed_against "$sba/aanf.pem" "$sba/aanf.key" aanf
+# The seed then refuses this server, with the TLS feature status_request and
+# without an OCSP response (OC09.feature); the name was in its ClientHello.
 check S09 "the client sends the name of the server in the SNI (RFC 6066 cl. 3)" \
     grep -aqF "Hostname in TLS extension: \"$aanf_name\"" "$run/s-server-aanf.out"
 
@@ -298,6 +543,28 @@ check G06.nrf "the NRF does not start with https and without sbi.fqdn" \
 check G06.ccf "the CCF does not start with TLS on CAPIF-3/4 and without internal.fqdn" \
     without_fqdn "$f5/bin/ccf" "$f5/config/ccfcfg.yaml" "fqdn is required with TLS"
 
+# ---------------------------------------------------------------- R1m
+# The identifier translation of the UDM (TS 29.503 cl. 5.2.2.2.10), with the
+# identity data of the UDR (TS 29.505 table 5.4.2.7-1) of test SUPIs, written
+# here and deleted after: the data of udm_sdm.py.
+step "R1m identifier translation of the UDM"
+gpsi_data() {
+    local p="$repo/free5gc/scripts/provision-gpsi.sh" db=mongodb://127.0.0.1:27017/free5gc
+    "$p" imsi-208930000000098 --msisdn msisdn-5511999990098 --extid extid-ue98@akma.example \
+        --af af6.akma.example.FF00000001=extid-af6-ue98@akma.example \
+        --allowed-af af6.akma.example.FF00000001 --allowed-af af1.akma.example.FF00000001 >"$run/m-data.out" 2>&1 &&
+        "$p" imsi-208930000000094 --delete >>"$run/m-data.out" 2>&1 &&
+        # The blank MSISDN that the web console stores, which the script refuses.
+        mongosh --quiet "$db" --eval "db.getCollection('subscriptionData.identityData').updateOne(
+            {ueId: 'imsi-208930000000095'}, {\$set: {ueId: 'imsi-208930000000095', gpsi: 'msisdn-'}}, {upsert: true})" \
+            >>"$run/m-data.out" 2>&1
+}
+check R1m.data "identity data of the test SUPIs written in the UDR (provision-gpsi.sh)" gpsi_data
+python3 -I "$repo/af/scripts/negative/udm_sdm.py" "$entities" "$sba" | tee -a "$results"
+for s in imsi-208930000000098 imsi-208930000000095; do
+    "$repo/free5gc/scripts/provision-gpsi.sh" "$s" --delete >>"$run/m-data.out" 2>&1
+done
+
 # ---------------------------------------------------------------- R2
 step "R2 registration and Ua* from the UE"
 check R2.registration "Initial Registration is successful" wait_for "$run/ue.log" "Initial Registration is successful" 5
@@ -311,6 +578,11 @@ check R2.akid-aanf "A-KID of the UE = A-KID registered at the AAnF" \
 ua -n 3 >"$run/ua-1.out" 2>&1
 check R2.ua "Ua* from the UE, through the user plane, with the K_AF of the ME (3 requests)" \
     grep -q "session established (nc 00000003)" "$run/ua-1.out"
+# The request of the AF to the AAnF: the User-Agent of TS 29.500
+# table 5.2.2.2-1 and 3gpp-Sbi-NF-Peer-Info (cl. 5.2.3.2.21), with srcinst,
+# the NF instance of the User-Agent, and dstinst, the AAnF of its aanfList.
+check I04 "the AF to the AAnF: User-Agent AF-<NF Instance ID> and 3gpp-Sbi-NF-Peer-Info with srcinst and dstinst (TS 29.500)" \
+    grep -aqE "POST /naanf-akma/v1/retrieve-applicationkey, User-Agent AF-([0-9a-f-]{36}), 3gpp-Sbi-NF-Peer-Info srcinst=\\1; dstinst=$aanf_nf" "$f5log"
 
 # ---------------------------------------------------------------- R2k
 # The AKMA key service of the ME (TS 33.535 cl. 4.4.3): uaclient got its K_AF
@@ -344,6 +616,34 @@ awk '{print} /^akmaKeyService:/ {svc=1} svc && /^  applications:/ {print "    - 
 timeout 5 "$uer/build/nr-ue" -c "$run/ue-duplicate.yaml" >"$run/ua-k-dup.out" 2>&1
 check R2k.duplicate "a configuration that gives one AF_ID to two applications is refused" \
     grep -q "is given to more than one application" "$run/ua-k-dup.out"
+# NFKC in the ME (TS 33.220 B.2.1.2): the user of uaclient asks for the K_AF of
+# af1.akma.example in fullwidth letters. The ME puts the FQDN in NFKC: the
+# AF_ID is af1.akma.example.FF00000001 of the policy, and the K_AF the one the
+# AAnF gives af1 for it. The K_AF stays in memory, out of the files of the run.
+nfkc_kaf() {
+    local line akid kaf got
+    line="$(python3 -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall("KAF \uff41\uff46\uff11.akma.example FF00000001\n".encode())
+print(s.makefile().readline().strip())' "/run/ueransim/akma-$supi.sock" 2>&1)"
+    akid="$(sed -n "s/^OK a-kid=\([^ ]*\) af-id=$fqdn\.FF00000001 k-af=[0-9a-f]\{64\}\$/\1/p" <<<"$line")"
+    kaf="$(sed -n 's/^OK .* k-af=\([0-9a-f]\{64\}\)$/\1/p' <<<"$line")"
+    echo "${line%% k-af=*}" >"$run/ua-k-nfkc.out"
+    [ -n "$akid" ] && [ -n "$kaf" ] || return 1
+    got="$("$seed" retrieve --aanf "$aanf_uri" --af-id "$fqdn.FF00000001" --akid "$akid" 2>&1 | sed -n 's/^kaf: //p')"
+    [ -n "$got" ] && [ "${got,,}" = "${kaf,,}" ]
+}
+check I06 "NFKC in the ME: the K_AF of af1.akma.example in fullwidth letters is the one of the AAnF for $fqdn.FF00000001 (TS 33.220 B.2.1.2)" \
+    nfkc_kaf
+# The same AF_ID in fullwidth letters for another application: one AF_ID after
+# NFKC, refused as R2k.duplicate.
+fullwidth="$(printf '\xef\xbd\x81\xef\xbd\x86\xef\xbc\x91')"
+awk -v fw="$fullwidth" '{print} /^akmaKeyService:/ {svc=1} svc && /^  applications:/ {print "    - name: other\n      uid: 0\n      afIds:\n        - " fw ".akma.example.FF00000001"; svc=0}' \
+    "$uer/config/free5gc-ue.yaml" >"$run/ue-duplicate-nfkc.yaml"
+timeout 5 "$uer/build/nr-ue" -c "$run/ue-duplicate-nfkc.yaml" >"$run/ua-k-dup-nfkc.out" 2>&1
+check I07 "an AF_ID equal to another after NFKC, for another application, is refused (TS 33.535 cl. 4.4.3; TS 33.220 B.2.1.2)" \
+    grep -q "AF_ID $fqdn.FF00000001 is given to more than one application" "$run/ua-k-dup-nfkc.out"
 
 # ---------------------------------------------------------------- R2t
 # The TLS profiles of TS 24.109 Annex K, with the K_AF of the ME for the AF_ID
@@ -371,6 +671,56 @@ check R2t.me "the ME gave uaclient the K_AF of each AF_ID of the TLS profiles" \
 ua -profile psk-tls13 -psk-ke-only -connect "$af_ip" -n 1 >"$run/ua-t-psk-ke.out" 2>&1
 check R2t.psk-ke "a ClientHello with psk_ke only is refused (TS 33.210 cl. 6.2.2)" \
     grep -q "wolftls: handshake" "$run/ua-t-psk-ke.out"
+# OC14: the UE checked the OCSP response of the AF in each connection of the two
+# K.2 sessions above, also in the resumed one, where the response is the one of
+# the session (TS 33.310 cl. 6.1b), and did not need the CRL. The line of the
+# response comes before the one of its session; on the first connection, the line
+# of the ME is between them.
+k2_responses() { # <output of uaclient> <connections> <the last session line>
+    awk -v n="$2" -v last="$3" '
+        /^OCSP response of the AF: good, next update [0-9TZ:-]+$/ { good++; before = 1; next }
+        /^OCSP response of the AF|^CRL / { other = 1 }
+        /^session established/ { ok = (before && $0 ~ last); before = 0 }
+        END { exit !(ok && good == n && !other) }' "$1"
+}
+check OC14.tls13 "the UE on K.2 in TLS 1.3: the OCSP response of the AF good in each of the three connections, also in the resumed one, and no CRL fetched" \
+    k2_responses "$run/ua-t-k2.out" 3 "nc 00000002.*TLS 1.3.*resumed true"
+check OC14.tls12 "the UE on K.2 in TLS 1.2: the OCSP response of the AF good, and no CRL fetched" \
+    k2_responses "$run/ua-t-k2-12.out" 1 "nc 00000001.*TLS 1.2"
+# OC15: the servers of OpenSSL that the AF machine starts at sync point K2 on
+# port 8457, in this order: the revoked certificate with the name of the AF, with
+# its response; the same without a response; the certificate of the AF with its
+# response. Each serves one connection, and the next one starts after it: the UE
+# tries again while there is none.
+k2_connect() { # <name of the output>
+    local i
+    for ((i = 0; i < 30; i++)); do
+        ua -profile digest-tls -ca "$ca" -connect "$af_ip:8457" -n 1 >"$run/oc15-$1.out" 2>&1
+        grep -qE 'connection refused|connection reset by peer' "$run/oc15-$1.out" || return 0
+        sleep 0.5
+    done
+}
+sync_point K2
+k2_connect response
+check OC15.response "the UE refuses the certificate of the AF revoked by the stapled response (TS 33.310 cl. 6.1b; RFC 6960 cl. 2.2)" \
+    grep -q 'revoked by OCSP response (at .*, reason keyCompromise)' "$run/oc15-response.out"
+# The connections of the UE to the directory, on the interface of the PDU session.
+sudo timeout 30 ip netns exec ueransim-ue tcpdump -i uesimtun0 -nn -l -c 1 \
+    "tcp[tcpflags] & tcp-syn != 0 and dst host $af_ip and dst port ${k2_ldap##*:}" \
+    >"$run/oc15-tunnel.out" 2>&1 </dev/null &
+tunnel=$!
+wait_for "$run/oc15-tunnel.out" "listening on uesimtun0" 10
+k2_connect crl
+check OC15.crl "without a response, the UE refuses it by the CRL of the directory of the CA of K.2 (TS 33.310 cl. 6.1a and 6.3.1)" \
+    bash -c 'grep -qF "fetched from ldap://$2/" "$1" && grep -Eq "certificate [0-9a-f]+ revoked$" "$1" &&
+        ! grep -q "^OCSP response" "$1"' _ "$run/oc15-crl.out" "$k2_ldap"
+wait "$tunnel"
+ue_ip="$(sed -n 's/^AF .* from \([0-9.]*\), profile .*/\1/p' "$run/oc15-crl.out")"
+check OC15.tunnel "that CRL came over the PDU session: the connection of ${ue_ip:-the UE} to the directory on uesimtun0" \
+    grep -qF " > $af_ip.${k2_ldap##*:}: Flags [S]" <(grep -F " IP ${ue_ip:-none}." "$run/oc15-tunnel.out")
+k2_connect good
+check OC15.good "the UE accepts the certificate of the AF with a good response from the same server: the TLS goes on (control)" \
+    bash -c 'grep -qF "OCSP response of the AF: good" "$1" && grep -qF "AF answered 200" "$1"' _ "$run/oc15-good.out"
 
 # ---------------------------------------------------------------- R2d
 # The DTLS profiles (TS 33.535 Annex C): a CoAP GET over UDP through the user

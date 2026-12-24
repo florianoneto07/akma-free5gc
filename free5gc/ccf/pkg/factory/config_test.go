@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const sample = `info:
@@ -88,6 +89,60 @@ func TestConfig(t *testing.T) {
 			t.Fatalf("%s: accepted", name)
 		}
 	}
+	// The URIs of the certificates of the API invokers: HTTP, with a host.
+	withUris := func(crl, ocsp string) string {
+		return strings.Replace(sample, "    invokerCertLifetime: 8760h\n",
+			"    invokerCertLifetime: 8760h\n    crlUri: "+crl+"\n    ocspUri: "+ocsp+"\n", 1)
+	}
+	uriCfg, err := readSample(t, withUris("http://192.168.16.130:8030/ccf-ca.crl", "http://192.168.16.130:8030/ocsp"))
+	if err != nil || uriCfg.Configuration.Ca.OcspUri != "http://192.168.16.130:8030/ocsp" {
+		t.Fatalf("ocspUri: %v", err)
+	}
+	// The name by LDAPv3: a host, the DN and the single attribute of the CRL
+	// (RFC 4516; RFC 4523 cl. 2.2), in the form that the readers support.
+	const ldapUri = "ldap://192.168.16.130:8389/CN=CAPIF%20core%20function%20test%20CA,O=AKMA%20test" +
+		"?certificateRevocationList;binary"
+	withLdap := func(uri string) string {
+		return strings.Replace(sample, "    invokerCertLifetime: 8760h\n",
+			"    invokerCertLifetime: 8760h\n    crlLdapUri: "+uri+"\n    crlUri: http://192.168.16.130:8030/ccf-ca.crl\n", 1)
+	}
+	for _, uri := range []string{
+		ldapUri,
+		"ldap://192.168.16.130/CN=CAPIF%20core%20function%20test%20CA,O=AKMA%20test?certificateRevocationList;binary?base",
+		"ldap://192.168.16.130:8389/O=AKMA%20test?certificateRevocationList;binary?base?(objectClass=*)?x-ext",
+	} {
+		cfg, err := readSample(t, withLdap(uri))
+		if err != nil || cfg.Configuration.Ca.CrlLdapUri != uri {
+			t.Fatalf("crlLdapUri %s: %v", uri, err)
+		}
+	}
+	for _, uri := range []string{
+		"http://192.168.16.130:8030/ccf-ca.crl",
+		"ldap:///CN=CAPIF%20core%20function%20test%20CA,O=AKMA%20test?certificateRevocationList;binary",
+		"ldap://192.168.16.130:8389/?certificateRevocationList;binary",
+		"ldap://192.168.16.130:8389/O=AKMA%20test",
+		"ldap://192.168.16.130:8389/O=AKMA%20test?certificateRevocationList",
+		"ldap://192.168.16.130:8389/O=AKMA%20test?certificateRevocationList;binary,cn",
+		"ldap://192.168.16.130:8389/O=AKMA%20test?certificateRevocationList;binary?one",
+		"ldap://192.168.16.130:8389/O=AKMA%20test?certificateRevocationList;binary?base?(cn=*)",
+		"ldap://192.168.16.130:8389/O=AKMA%20test?certificateRevocationList;binary???!x-ext",
+		"ldap://user@192.168.16.130:8389/O=AKMA%20test?certificateRevocationList;binary",
+		"ldap://192.168.16.130:0/O=AKMA%20test?certificateRevocationList;binary",
+	} {
+		if _, err := readSample(t, withLdap(uri)); err == nil || !strings.Contains(err.Error(), "ca.crlLdapUri") {
+			t.Fatalf("crlLdapUri %s: %v", uri, err)
+		}
+	}
+	for _, uris := range [][2]string{
+		{"http://192.168.16.130:8030/ccf-ca.crl", "https://192.168.16.130:8030/ocsp"},
+		{"http://192.168.16.130:8030/ccf-ca.crl", "http:///ocsp"},
+		{"ldap://192.168.16.130/cn=ca", "http://192.168.16.130:8030/ocsp"},
+		{"http://user@192.168.16.130:8030/ccf-ca.crl", "http://192.168.16.130:8030/ocsp"},
+	} {
+		if _, err := readSample(t, withUris(uris[0], uris[1])); err == nil {
+			t.Fatalf("crlUri %s, ocspUri %s: accepted", uris[0], uris[1])
+		}
+	}
 	withTls := strings.Replace(sample, "    bindingIPv4: 127.0.0.1\n    port: 8020\n",
 		"    bindingIPv4: 127.0.0.1\n    port: 8020\n    fqdn: ccf.example\n"+
 			"    certificate: cert/sba/ccf-internal.pem\n    key: cert/sba/ccf-internal.key\n    ca: cert/sba/sba-ca.pem\n", 1)
@@ -120,5 +175,31 @@ func TestConfig(t *testing.T) {
 		"    - name: other\n      apfId: other-apf\n      aefIds:\n        - nef-aef\n  invokerProfiles:", 1)
 	if _, err := readSample(t, twoProviders); err == nil {
 		t.Fatal("an AEF in two providers: accepted")
+	}
+
+	// The API invocation logs (TS 23.222 cl. 8.19.3 NOTE 2).
+	if d, _ := cfg.Configuration.Logs.GetRetention(); d != 24*time.Hour {
+		t.Fatalf("default retention: %v", d)
+	}
+	if n, _ := cfg.Configuration.Logs.GetMaxEntries(); n != 10000 {
+		t.Fatalf("default maxEntries: %d", n)
+	}
+	withLogs := func(logs string) string {
+		return strings.Replace(sample, "  invokerProfiles:", "  logs:\n"+logs+"  invokerProfiles:", 1)
+	}
+	logsCfg, err := readSample(t, withLogs("    retention: 2h\n    maxEntries: 50\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := logsCfg.Configuration.Logs.GetRetention()
+	n, _ := logsCfg.Configuration.Logs.GetMaxEntries()
+	if d != 2*time.Hour || n != 50 {
+		t.Fatalf("logs: %v %d", d, n)
+	}
+	for _, bad := range []string{"    retention: 30s\n", "    retention: 721h\n", "    retention: a day\n",
+		"    maxEntries: 0\n", "    maxEntries: 1000001\n"} {
+		if _, err := readSample(t, withLogs(bad)); err == nil {
+			t.Fatalf("logs %q: accepted", bad)
+		}
 	}
 }

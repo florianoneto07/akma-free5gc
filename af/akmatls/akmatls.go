@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
+	"github.com/free5gc/openapi/sbitls"
 )
 
 // Profiles of the Ua* server of the AF and of the client.
@@ -111,14 +112,18 @@ var TLS12CipherSuites = []uint16{
 var curves = []tls.CurveID{tls.CurveP256, tls.X25519, tls.CurveP384}
 
 // ServerConfig returns the K.2 configuration of the AF: TLS 1.2 and 1.3,
-// the cipher suites and groups of TS 33.210 cl. 6.2, and session tickets
-// accepted for SessionLifetime from their issue.
-func ServerConfig(cert tls.Certificate) *tls.Config {
+// the cipher suites and groups of TS 33.210 cl. 6.2, the certificate with its
+// OCSP response, which "should be supported" (TS 33.210 cl. 6.2.2 and 6.2.3;
+// RFC 6066 cl. 8; RFC 8446 cl. 4.4.2.1), and session tickets accepted for
+// SessionLifetime from their issue. Without Certificates, crypto/tls asks the
+// stapler for the certificate in every full handshake; without a response, the
+// certificate goes alone.
+func ServerConfig(stapler *sbitls.Stapler) *tls.Config {
 	cfg := &tls.Config{
 		MinVersion:       tls.VersionTLS12,
 		CipherSuites:     TLS12CipherSuites,
 		CurvePreferences: curves,
-		Certificates:     []tls.Certificate{cert},
+		GetCertificate:   stapler.GetCertificate,
 	}
 	boundTickets(cfg, SessionLifetime, time.Now)
 	return cfg
@@ -127,6 +132,8 @@ func ServerConfig(cert tls.Certificate) *tls.Config {
 // ClientConfig returns the K.2 configuration of the UE: the certificate of
 // the AF must chain to roots and match serverName, the FQDN of the AF
 // (TS 33.222 cl. 5.3.1.3, RFC 2818 cl. 3.1). No client certificate is sent.
+// The revocation of the certificate is checked by the client, package
+// uaclient.
 func ClientConfig(serverName string, roots *x509.CertPool) *tls.Config {
 	return &tls.Config{
 		ServerName:       serverName,

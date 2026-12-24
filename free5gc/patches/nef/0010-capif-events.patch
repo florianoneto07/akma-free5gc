@@ -1,0 +1,1662 @@
+diff --git a/internal/context/capif.go b/internal/context/capif.go
+index 944be20..b13a91d 100644
+--- a/internal/context/capif.go
++++ b/internal/context/capif.go
+@@ -39,6 +39,21 @@ type CapifInvoker struct {
+ 	fetched time.Time
+ }
+ 
++// Why an API invoker is gone: the CAPIF events API_INVOKER_OFFBOARDED and
++// API_INVOKER_AUTHORIZATION_REVOKED (3GPP TS 29.222 clause 8.3.4.3.3).
++const (
++	CapifGoneOffboarded = "offboarded"
++	CapifGoneRevoked    = "revoked"
++)
++
++// goneInvoker is an API invoker that the CAPIF core function notified as
++// offboarded or revoked: its access tokens are refused until the end of the
++// retention (3GPP TS 33.122 clause 6.8 step 8 and Annex C.5).
++type goneInvoker struct {
++	reason string
++	until  time.Time
++}
++
+ // Capif is the state of the NEF as API publishing function and API exposing
+ // function of CAPIF (3GPP TS 29.522 clause 7).
+ type Capif struct {
+@@ -56,10 +71,18 @@ type Capif struct {
+ 	tokenCrlMaxAge         time.Duration
+ 
+ 	invokerInfoLifetime time.Duration
++	goneRetention       time.Duration
+ 
+ 	mu       sync.Mutex
+ 	invokers map[string]CapifInvoker
++	gone     map[string]goneInvoker
+ 	apiId    string
++	// subscriptionId is the subscription of the NEF to CAPIF events at the
++	// CAPIF core function (3GPP TS 29.222 clause 5.4.2.2).
++	subscriptionId string
++
++	// Conns are the TLS connections of the API invokers on CAPIF-2e.
++	Conns *CapifConns
+ 
+ 	// Now returns the current time; tests replace it.
+ 	Now func() time.Time
+@@ -77,7 +100,11 @@ func NewCapif(cfg *factory.Capif) (*Capif, error) {
+ 		if err != nil {
+ 			return nil, fmt.Errorf("capif.tokenPublicKey: %w", err)
+ 		}
+-		return NewCapifWithKey(key, lifetime)
++		c, err := NewCapifWithKey(key, lifetime)
++		if err != nil {
++			return nil, err
++		}
++		return c, c.setGoneRetention(cfg)
+ 	}
+ 	cert, err := loadCertificate(cfg.TokenCertificate)
+ 	if err != nil {
+@@ -99,7 +126,18 @@ func NewCapif(cfg *factory.Capif) (*Capif, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("capif.tokenCertificate: %w", err)
+ 	}
+-	return c, nil
++	return c, c.setGoneRetention(cfg)
++}
++
++// setGoneRetention takes how long the access tokens of an API invoker
++// offboarded or revoked are refused from the configuration.
++func (c *Capif) setGoneRetention(cfg *factory.Capif) error {
++	d, err := cfg.GetGoneInvokerRetention()
++	if err != nil {
++		return err
++	}
++	c.goneRetention = d
++	return nil
+ }
+ 
+ // NewCapifWithCertificate builds the state with the certificate of the access
+@@ -168,7 +206,10 @@ func NewCapifWithKey(key *ecdsa.PublicKey, invokerInfoLifetime time.Duration) (*
+ 		TokenKey:            key,
+ 		TokenKid:            kid,
+ 		invokerInfoLifetime: invokerInfoLifetime,
++		goneRetention:       factory.NefCapifDefaultGoneInvokerRetention,
+ 		invokers:            make(map[string]CapifInvoker),
++		gone:                make(map[string]goneInvoker),
++		Conns:               NewCapifConns(),
+ 		Now:                 time.Now,
+ 	}, nil
+ }
+@@ -238,14 +279,54 @@ func (c *Capif) Invoker(id string) (CapifInvoker, bool) {
+ 	return inv, true
+ }
+ 
+-// SetInvoker keeps the data of an API invoker, obtained now.
++// SetInvoker keeps the data of an API invoker, obtained now; not of an API
++// invoker that is gone, whose data came before it went.
+ func (c *Capif) SetInvoker(inv CapifInvoker) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
++	if _, gone := c.goneLocked(inv.Id); gone {
++		return
++	}
+ 	inv.fetched = c.Now()
+ 	c.invokers[inv.Id] = inv
+ }
+ 
++// SetGone deletes the data of an API invoker that the CAPIF core function
++// notified as offboarded or revoked, and refuses its access tokens for the
++// configured retention (3GPP TS 33.122 clause 6.8 step 8).
++func (c *Capif) SetGone(id, reason string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	now := c.Now()
++	for other, g := range c.gone {
++		if !now.Before(g.until) {
++			delete(c.gone, other)
++		}
++	}
++	delete(c.invokers, id)
++	c.gone[id] = goneInvoker{reason: reason, until: now.Add(c.goneRetention)}
++}
++
++// Gone returns why an API invoker is gone, CapifGoneOffboarded or
++// CapifGoneRevoked, while its access tokens are refused.
++func (c *Capif) Gone(id string) (string, bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.goneLocked(id)
++}
++
++func (c *Capif) goneLocked(id string) (string, bool) {
++	g, ok := c.gone[id]
++	if !ok {
++		return "", false
++	}
++	if !c.Now().Before(g.until) {
++		delete(c.gone, id)
++		return "", false
++	}
++	return g.reason, true
++}
++
+ // ForgetInvoker drops the data of an API invoker.
+ func (c *Capif) ForgetInvoker(id string) {
+ 	c.mu.Lock()
+@@ -269,3 +350,29 @@ func (c *Capif) TakeApiId() string {
+ 	c.apiId = ""
+ 	return apiId
+ }
++
++// SetSubscriptionId keeps the identifier of the subscription of the NEF to
++// CAPIF events.
++func (c *Capif) SetSubscriptionId(id string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.subscriptionId = id
++}
++
++// SubscriptionId returns the identifier of the subscription of the NEF to
++// CAPIF events, "" without one.
++func (c *Capif) SubscriptionId() string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.subscriptionId
++}
++
++// TakeSubscriptionId returns the identifier of the subscription and forgets
++// it.
++func (c *Capif) TakeSubscriptionId() string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	id := c.subscriptionId
++	c.subscriptionId = ""
++	return id
++}
+diff --git a/internal/context/capif_conns.go b/internal/context/capif_conns.go
+new file mode 100644
+index 0000000..1e36e27
+--- /dev/null
++++ b/internal/context/capif_conns.go
+@@ -0,0 +1,91 @@
++package context
++
++import (
++	"net"
++	"sync"
++)
++
++// CapifConns keeps the open TLS connections of the SBI server and, for those
++// of the API invokers on CAPIF-2e, the CN of the client certificate: the API
++// invoker identifier (3GPP TS 29.222 table 8.4.4.2.5-1). With it, the NEF
++// closes the connections of an API invoker offboarded or revoked (3GPP
++// TS 33.122 clause 6.8 step 10).
++type CapifConns struct {
++	mu sync.Mutex
++	// conns maps an open connection to its API invoker, "" for another
++	// client or before the handshake ends.
++	conns map[net.Conn]string
++}
++
++// NewCapifConns returns an empty set of connections.
++func NewCapifConns() *CapifConns {
++	return &CapifConns{conns: make(map[net.Conn]string)}
++}
++
++// Opened records a connection that the server accepted.
++func (r *CapifConns) Opened(c net.Conn) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.conns[c] = ""
++}
++
++// Identified records the API invoker of an open connection, after its
++// handshake. A connection already closed is not recorded again.
++func (r *CapifConns) Identified(c net.Conn, invoker string) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if _, open := r.conns[c]; open {
++		r.conns[c] = invoker
++	}
++}
++
++// Closed forgets a connection.
++func (r *CapifConns) Closed(c net.Conn) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	delete(r.conns, c)
++}
++
++// CloseInvoker closes the connections of an API invoker and returns how many
++// it closed. The empty identifier, of the other clients, closes nothing.
++func (r *CapifConns) CloseInvoker(invoker string) int {
++	if invoker == "" {
++		return 0
++	}
++	var conns []net.Conn
++	r.mu.Lock()
++	for c, id := range r.conns {
++		if id == invoker {
++			conns = append(conns, c)
++			delete(r.conns, c)
++		}
++	}
++	r.mu.Unlock()
++	for _, c := range conns {
++		_ = c.Close()
++	}
++	return len(conns)
++}
++
++// Count returns how many open connections an API invoker has.
++func (r *CapifConns) Count(invoker string) int {
++	if invoker == "" {
++		return 0
++	}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	n := 0
++	for _, id := range r.conns {
++		if id == invoker {
++			n++
++		}
++	}
++	return n
++}
++
++// Len returns how many connections are open.
++func (r *CapifConns) Len() int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return len(r.conns)
++}
+diff --git a/internal/context/capif_gone_test.go b/internal/context/capif_gone_test.go
+new file mode 100644
+index 0000000..0d7a5a5
+--- /dev/null
++++ b/internal/context/capif_gone_test.go
+@@ -0,0 +1,109 @@
++package context
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/free5gc/nef/pkg/factory"
++	"github.com/stretchr/testify/require"
++)
++
++// TestCapifGone covers the API invokers that the CAPIF core function notified
++// as offboarded or revoked (3GPP TS 33.122 clause 6.8 step 8).
++func TestCapifGone(t *testing.T) {
++	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	capif, err := NewCapif(&factory.Capif{TokenPublicKey: writePublicKey(t, &key.PublicKey),
++		GoneInvokerRetention: "30m"})
++	require.NoError(t, err)
++	now := time.Now()
++	capif.Now = func() time.Time { return now }
++
++	capif.SetInvoker(CapifInvoker{Id: "a"})
++	capif.SetGone("a", CapifGoneOffboarded)
++	_, ok := capif.Invoker("a")
++	require.False(t, ok, "the data of the API invoker deleted")
++	reason, gone := capif.Gone("a")
++	require.True(t, gone)
++	require.Equal(t, CapifGoneOffboarded, reason)
++	// Data obtained from the CAPIF core function before the notification is
++	// not kept again.
++	capif.SetInvoker(CapifInvoker{Id: "a"})
++	_, ok = capif.Invoker("a")
++	require.False(t, ok)
++
++	now = now.Add(10 * time.Minute)
++	capif.SetGone("b", CapifGoneRevoked)
++	now = now.Add(20 * time.Minute)
++	_, gone = capif.Gone("a")
++	require.False(t, gone, "beyond the retention")
++	capif.SetInvoker(CapifInvoker{Id: "a"})
++	_, ok = capif.Invoker("a")
++	require.True(t, ok)
++	reason, gone = capif.Gone("b")
++	require.True(t, gone)
++	require.Equal(t, CapifGoneRevoked, reason)
++	// The entries beyond the retention go with the next one.
++	now = now.Add(10 * time.Minute)
++	capif.SetGone("c", CapifGoneOffboarded)
++	require.Len(t, capif.gone, 1)
++
++	// One hour by default.
++	capif, err = NewCapifWithKey(&key.PublicKey, time.Minute)
++	require.NoError(t, err)
++	require.Equal(t, time.Hour, capif.goneRetention)
++	_, err = NewCapif(&factory.Capif{TokenPublicKey: writePublicKey(t, &key.PublicKey), GoneInvokerRetention: "1x"})
++	require.Error(t, err)
++
++	capif.SetSubscriptionId("sub-1")
++	require.Equal(t, "sub-1", capif.SubscriptionId())
++	require.Equal(t, "sub-1", capif.TakeSubscriptionId())
++	require.Empty(t, capif.SubscriptionId())
++}
++
++// TestCapifConns covers the TLS connections of the API invokers and their
++// closing (3GPP TS 33.122 clause 6.8 step 10).
++func TestCapifConns(t *testing.T) {
++	r := NewCapifConns()
++	a1, a1Peer := net.Pipe()
++	a2, a2Peer := net.Pipe()
++	b, bPeer := net.Pipe()
++	nf, _ := net.Pipe()
++	defer func() {
++		for _, c := range []net.Conn{a1Peer, a2Peer, b, bPeer, nf} {
++			_ = c.Close()
++		}
++	}()
++	for _, c := range []net.Conn{a1, a2, b, nf} {
++		r.Opened(c)
++	}
++	r.Identified(a1, "a")
++	r.Identified(a2, "a")
++	r.Identified(b, "b")
++	// A connection closed before the end of its handshake is not kept.
++	late, _ := net.Pipe()
++	r.Identified(late, "a")
++	require.Equal(t, 4, r.Len())
++	require.Equal(t, 2, r.Count("a"))
++
++	require.Equal(t, 2, r.CloseInvoker("a"))
++	for _, peer := range []net.Conn{a1Peer, a2Peer} {
++		_, err := peer.Read(make([]byte, 1))
++		require.ErrorIs(t, err, io.EOF)
++	}
++	require.Equal(t, 2, r.Len())
++	require.Zero(t, r.CloseInvoker("a"))
++
++	r.Closed(b)
++	require.Zero(t, r.CloseInvoker("b"))
++	require.Equal(t, 1, r.Len())
++	// The clients that are not API invokers have no identifier, and the
++	// empty one closes nothing.
++	require.Zero(t, r.Count(""))
++	require.Zero(t, r.CloseInvoker(""))
++	require.Equal(t, 1, r.Len())
++}
+diff --git a/internal/sbi/api_capif.go b/internal/sbi/api_capif.go
+index 91e93ee..3907ad1 100644
+--- a/internal/sbi/api_capif.go
++++ b/internal/sbi/api_capif.go
+@@ -57,3 +57,45 @@ func (s *Server) apiPostCheckAuthentication(gc *gin.Context) {
+ 	}
+ 	s.Processor().CheckAuthentication(gc, &req, ap.Addr().Unmap())
+ }
++
++// getCapifNotifyRoutes returns the callback of the NEF as subscriber of CAPIF
++// events (3GPP TS 29.222 clause 8.3.3).
++func (s *Server) getCapifNotifyRoutes() []Route {
++	return []Route{
++		{
++			Method:  http.MethodPost,
++			Pattern: "/events",
++			APIFunc: s.apiPostCapifEventNotification,
++		},
++	}
++}
++
++func (s *Server) apiPostCapifEventNotification(gc *gin.Context) {
++	// The CAPIF core function first: it is known by its certificate (3GPP
++	// TS 33.122 clause 6.6).
++	if !s.Processor().CheckCcfClient(gc) {
++		return
++	}
++	mediaType, _, err := mime.ParseMediaType(gc.GetHeader("Content-Type"))
++	if err != nil || mediaType != "application/json" {
++		processor.WriteAkmaProblem(gc, &models.ProblemDetails{
++			Title:  "Unsupported Media Type",
++			Status: http.StatusUnsupportedMediaType,
++			Detail: "the request body must be application/json",
++		})
++		return
++	}
++	reqBody, err := gc.GetRawData()
++	if err != nil {
++		logger.SBILog.Errorf("Get Request Body error: %+v", err)
++		processor.WriteAkmaProblem(gc, openapi.ProblemDetailsSystemFailure(err.Error()))
++		return
++	}
++	var n models.CapifEventNotification
++	if err = openapi.Deserialize(&n, reqBody, "application/json"); err != nil {
++		logger.SBILog.Errorf("Deserialize Request Body error: %+v", err)
++		processor.WriteAkmaProblem(gc, openapi.ProblemDetailsMalformedReqSyntax(err.Error()))
++		return
++	}
++	s.Processor().CapifEventNotification(gc, &n)
++}
+diff --git a/internal/sbi/capif_conns.go b/internal/sbi/capif_conns.go
+new file mode 100644
+index 0000000..d0bc915
+--- /dev/null
++++ b/internal/sbi/capif_conns.go
+@@ -0,0 +1,65 @@
++package sbi
++
++import (
++	"context"
++	"crypto/tls"
++	"net"
++	"net/http"
++
++	nef_context "github.com/free5gc/nef/internal/context"
++	"github.com/free5gc/openapi/sbitls"
++)
++
++// trackCapifConns keeps, in conns, the TLS connections of server and, after
++// the handshake of each, its API invoker, given by invokerOf; the NEF closes
++// them when the API invoker is offboarded or revoked (3GPP TS 33.122
++// clause 6.8 step 10).
++func trackCapifConns(server *http.Server, conns *nef_context.CapifConns,
++	invokerOf func(*tls.ConnectionState) (string, bool),
++) {
++	connContext := server.ConnContext
++	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
++		if connContext != nil {
++			ctx = connContext(ctx, c)
++		}
++		if tc, ok := c.(*tls.Conn); ok {
++			conns.Opened(tc)
++			go identifyConn(ctx, tc, conns, invokerOf)
++		}
++		return ctx
++	}
++	connState := server.ConnState
++	server.ConnState = func(c net.Conn, state http.ConnState) {
++		if connState != nil {
++			connState(c, state)
++		}
++		if state == http.StateClosed || state == http.StateHijacked {
++			conns.Closed(c)
++		}
++	}
++}
++
++// identifyConn waits for the handshake of a connection, which runs once
++// whoever asks for it first, and records its API invoker.
++func identifyConn(ctx context.Context, tc *tls.Conn, conns *nef_context.CapifConns,
++	invokerOf func(*tls.ConnectionState) (string, bool),
++) {
++	if err := tc.HandshakeContext(ctx); err != nil {
++		return
++	}
++	state := tc.ConnectionState()
++	if id, ok := invokerOf(&state); ok {
++		conns.Identified(tc, id)
++	}
++}
++
++// capifInvokerOfConn returns the API invoker of a connection on CAPIF-2e: the
++// CN of a client certificate of the CA of the API invokers (3GPP TS 29.222
++// table 8.4.4.2.5-1).
++func capifInvokerOfConn(state *tls.ConnectionState) (string, bool) {
++	cert := sbitls.PeerCertificate(state)
++	if cert == nil || !sbitls.IsExtraClient(state) {
++		return "", false
++	}
++	return cert.Subject.CommonName, true
++}
+diff --git a/internal/sbi/capif_events_test.go b/internal/sbi/capif_events_test.go
+new file mode 100644
+index 0000000..b74e6b2
+--- /dev/null
++++ b/internal/sbi/capif_events_test.go
+@@ -0,0 +1,341 @@
++package sbi
++
++import (
++	"bytes"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/json"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	nef_context "github.com/free5gc/nef/internal/context"
++	"github.com/free5gc/nef/internal/logger"
++	"github.com/free5gc/nef/pkg/factory"
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/openapi/sbitls"
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/stretchr/testify/require"
++)
++
++// testPKI is a CA and the certificates it issues.
++type testPKI struct {
++	ca   *x509.Certificate
++	key  *ecdsa.PrivateKey
++	pool *x509.CertPool
++}
++
++func newTestPKI(t *testing.T, name string) *testPKI {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	require.NoError(t, err)
++	ca, err := x509.ParseCertificate(der)
++	require.NoError(t, err)
++	pool := x509.NewCertPool()
++	pool.AddCert(ca)
++	return &testPKI{ca: ca, key: key, pool: pool}
++}
++
++// issue returns a certificate of CN cn for the names, IP addresses or DNS
++// names.
++func (p *testPKI) issue(t *testing.T, cn string, names ...string) tls.Certificate {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
++	require.NoError(t, err)
++	tmpl := &x509.Certificate{
++		SerialNumber: serial, Subject: pkix.Name{CommonName: cn},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		KeyUsage:    x509.KeyUsageDigitalSignature,
++		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
++	}
++	for _, n := range names {
++		if ip := net.ParseIP(n); ip != nil {
++			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
++		} else {
++			tmpl.DNSNames = append(tmpl.DNSNames, n)
++		}
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.ca, &key.PublicKey, p.key)
++	require.NoError(t, err)
++	leaf, err := x509.ParseCertificate(der)
++	require.NoError(t, err)
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
++}
++
++// state is the TLS state of a session with a client certificate of p.
++func (p *testPKI) state(t *testing.T, cn string, names ...string) *tls.ConnectionState {
++	t.Helper()
++	leaf := p.issue(t, cn, names...).Leaf
++	return &tls.ConnectionState{
++		PeerCertificates: []*x509.Certificate{leaf},
++		VerifiedChains:   [][]*x509.Certificate{{leaf, p.ca}},
++	}
++}
++
++// tokenKeyFile writes the public key of the access tokens of the CAPIF core
++// function.
++func tokenKeyFile(t *testing.T) (*ecdsa.PrivateKey, string) {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
++	require.NoError(t, err)
++	path := filepath.Join(t.TempDir(), "ccf-token.pub.pem")
++	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600))
++	return key, path
++}
++
++// accessToken is an access token of the CAPIF core function for invoker.
++func accessToken(t *testing.T, key *ecdsa.PrivateKey, invoker string) string {
++	t.Helper()
++	tok := jwt.NewWithClaims(jwt.SigningMethodES256, models.CapifAccessTokenClaims{
++		Iss: invoker, ClientId: invoker, Scope: "3gpp#nef-aef:3gpp-akma",
++		Exp: time.Now().Add(10 * time.Minute).Unix(),
++	})
++	kid, err := nef_context.Thumbprint(&key.PublicKey)
++	require.NoError(t, err)
++	tok.Header["kid"] = kid
++	s, err := tok.SignedString(key)
++	require.NoError(t, err)
++	return "Bearer " + s
++}
++
++// TestCapifEventNotification covers the notifications of CAPIF events to the
++// NEF (3GPP TS 29.222 clause 8.3.3): only from the CAPIF core function, of the
++// subscription of the NEF; for each API invoker, its data deleted, its access
++// tokens refused and its TLS connections closed before the answer (3GPP
++// TS 33.122 clause 6.8 steps 8 to 10).
++func TestCapifEventNotification(t *testing.T) {
++	const (
++		invoker = "0f9e8d7c-6b5a-4938-a7b6-c5d4e3f2a1b0"
++		revoked = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
++	)
++	key, keyFile := tokenKeyFile(t)
++	s := newCapifServer(t, &factory.Capif{
++		CcfUri:         "https://ccf.5gc.example.org:8020",
++		ApfId:          "nef-apf",
++		AefId:          "nef-aef",
++		TokenPublicKey: keyFile,
++		Interface:      &factory.CapifInterface{Fqdn: "nef.5gc.example.org", Port: 8000},
++	})
++	capif := s.Context().Capif
++	capif.SetSubscriptionId("sub-1")
++	operator := newTestPKI(t, "operator CA")
++	ccf := operator.state(t, "ccf", "ccf.5gc.example.org", "127.0.0.1")
++	var buf bytes.Buffer
++	out := logger.Log.Out
++	logger.Log.SetOutput(&buf)
++	defer logger.Log.SetOutput(out)
++
++	notify := func(state *tls.ConnectionState, contentType, body string) *httptest.ResponseRecorder {
++		req := httptest.NewRequest(http.MethodPost, factory.CapifNotifyResUriPrefix+"/events", strings.NewReader(body))
++		req.TLS = state
++		req.Header.Set("Content-Type", contentType)
++		w := httptest.NewRecorder()
++		s.router.ServeHTTP(w, req)
++		return w
++	}
++	notice := func(sub string, event models.CapifEvent, ids ...string) string {
++		b, err := json.Marshal(models.CapifEventNotification{
++			SubscriptionId: sub, Events: event, EventDetail: &models.CapifEventDetail{ApiInvokerIds: ids},
++		})
++		require.NoError(t, err)
++		return string(b)
++	}
++	problem := func(w *httptest.ResponseRecorder) models.ProblemDetails {
++		require.Equal(t, "application/problem+json", w.Header().Get("Content-Type"))
++		var pd models.ProblemDetails
++		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &pd))
++		return pd
++	}
++	offboarded := notice("sub-1", models.CapifEvent_API_INVOKER_OFFBOARDED, invoker)
++
++	// Only the CAPIF core function, by its certificate (3GPP TS 33.122
++	// clause 6.6).
++	for name, state := range map[string]*tls.ConnectionState{
++		"no TLS":                     nil,
++		"no client certificate":      {},
++		"another NF":                 operator.state(t, "amf", "amf.5gc.example.org"),
++		"a certificate not verified": {PeerCertificates: ccf.PeerCertificates},
++	} {
++		w := notify(state, "application/json", offboarded)
++		require.Equal(t, http.StatusForbidden, w.Code, name)
++	}
++	require.Contains(t, buf.String(), "CAPIF event notification refused: not the CCF (certificate of amf)")
++
++	for _, tc := range []struct {
++		name, contentType, body string
++		status                  int
++		cause, param            string
++	}{
++		{"not JSON", "text/plain", offboarded, http.StatusUnsupportedMediaType, "", ""},
++		{"malformed", "application/json", `{`, http.StatusBadRequest, "", ""},
++		{"no subscription", "application/json", notice("", models.CapifEvent_API_INVOKER_OFFBOARDED, invoker),
++			http.StatusBadRequest, "MANDATORY_IE_MISSING", "/subscriptionId"},
++		{"another subscription", "application/json", notice("sub-2", models.CapifEvent_API_INVOKER_OFFBOARDED, invoker),
++			http.StatusNotFound, "SUBSCRIPTION_NOT_FOUND", ""},
++		{"no event", "application/json", `{"subscriptionId":"sub-1","eventDetail":{"apiInvokerIds":["x"]}}`,
++			http.StatusBadRequest, "MANDATORY_IE_MISSING", "/events"},
++		{"another event", "application/json", notice("sub-1", models.CapifEvent_SERVICE_API_AVAILABLE, invoker),
++			http.StatusBadRequest, "MANDATORY_IE_INCORRECT", "/events"},
++		{"no eventDetail", "application/json", `{"subscriptionId":"sub-1","events":"API_INVOKER_OFFBOARDED"}`,
++			http.StatusBadRequest, "MANDATORY_IE_MISSING", "/eventDetail/apiInvokerIds"},
++		{"no API invoker", "application/json", notice("sub-1", models.CapifEvent_API_INVOKER_OFFBOARDED),
++			http.StatusBadRequest, "MANDATORY_IE_MISSING", "/eventDetail/apiInvokerIds"},
++		{"an empty API invoker", "application/json", notice("sub-1", models.CapifEvent_API_INVOKER_OFFBOARDED, invoker, ""),
++			http.StatusBadRequest, "MANDATORY_IE_INCORRECT", "/eventDetail/apiInvokerIds/1"},
++	} {
++		w := notify(ccf, tc.contentType, tc.body)
++		require.Equal(t, tc.status, w.Code, tc.name)
++		if tc.cause != "" {
++			pd := problem(w)
++			require.Equal(t, tc.cause, pd.Cause, tc.name)
++			if tc.param != "" {
++				require.Equal(t, tc.param, pd.InvalidParams[0].Param, tc.name)
++			}
++		}
++	}
++
++	// An API invoker with its data, a TLS connection and an access token.
++	capif.SetInvoker(nef_context.CapifInvoker{Id: invoker})
++	near, far := net.Pipe()
++	defer far.Close()
++	capif.Conns.Opened(near)
++	capif.Conns.Identified(near, invoker)
++	w := notify(ccf, "application/json", offboarded)
++	require.Equal(t, http.StatusNoContent, w.Code)
++	_, ok := capif.Invoker(invoker)
++	require.False(t, ok)
++	_, err := far.Read(make([]byte, 1))
++	require.ErrorIs(t, err, io.EOF, "the connection of the API invoker closed")
++	require.Contains(t, buf.String(),
++		"API invoker "+invoker+" offboarded (CCF event): data deleted, 1 TLS connections closed")
++	w = post(s, factory.AkmaResUriPrefix+"/retrieve", accessToken(t, key, invoker), `{}`)
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++	require.Equal(t, `Bearer error="invalid_token", error_description="the API invoker is offboarded"`,
++		w.Header().Get("WWW-Authenticate"))
++
++	// Revoked, named twice.
++	w = notify(ccf, "application/json",
++		notice("sub-1", models.CapifEvent_API_INVOKER_AUTHORIZATION_REVOKED, revoked, revoked))
++	require.Equal(t, http.StatusNoContent, w.Code)
++	require.Equal(t, 1, strings.Count(buf.String(),
++		"API invoker "+revoked+" authorization revoked (CCF event): data deleted, 0 TLS connections closed"))
++	w = post(s, factory.AkmaResUriPrefix+"/retrieve", accessToken(t, key, revoked), `{}`)
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++	require.Contains(t, w.Header().Get("WWW-Authenticate"), "revoked")
++}
++
++// TestCapifConnsTracking covers the TLS connections of the API invokers in a
++// server: each one known after its handshake, before any request, in HTTP/1.1
++// and HTTP/2, and the closing of those of one API invoker (3GPP TS 33.122
++// clause 6.8 step 10).
++func TestCapifConnsTracking(t *testing.T) {
++	invokers := newTestPKI(t, "CAPIF core function CA")
++	server := invokers.issue(t, "nef", "127.0.0.1")
++	conns := nef_context.NewCapifConns()
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	srv.EnableHTTP2 = true
++	srv.TLS = &tls.Config{
++		Certificates: []tls.Certificate{server},
++		ClientAuth:   tls.RequireAndVerifyClientCert,
++		ClientCAs:    invokers.pool,
++		NextProtos:   []string{"h2", "http/1.1"},
++	}
++	// The NFs of the operator are not API invokers.
++	trackCapifConns(srv.Config, conns, func(state *tls.ConnectionState) (string, bool) {
++		cert := sbitls.PeerCertificate(state)
++		if cert == nil || cert.Subject.CommonName == "nrf" {
++			return "", false
++		}
++		return cert.Subject.CommonName, true
++	})
++	srv.StartTLS()
++	defer srv.Close()
++
++	dial := func(cn, proto string) *tls.Conn {
++		c, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{
++			RootCAs:      invokers.pool,
++			Certificates: []tls.Certificate{invokers.issue(t, cn)},
++			NextProtos:   []string{proto},
++		})
++		require.NoError(t, err)
++		require.Equal(t, proto, c.ConnectionState().NegotiatedProtocol)
++		t.Cleanup(func() { _ = c.Close() })
++		return c
++	}
++	eventually := func(what string, cond func() bool) {
++		t.Helper()
++		deadline := time.Now().Add(5 * time.Second)
++		for !cond() {
++			if time.Now().After(deadline) {
++				t.Fatal(what)
++			}
++			time.Sleep(5 * time.Millisecond)
++		}
++	}
++	h1 := dial("inv-1", "http/1.1")
++	h2 := dial("inv-1", "h2")
++	other := dial("inv-2", "http/1.1")
++	nrf := dial("nrf", "http/1.1")
++	eventually("the connections known", func() bool {
++		return conns.Count("inv-1") == 2 && conns.Count("inv-2") == 1 && conns.Len() == 4
++	})
++
++	require.Equal(t, 2, conns.CloseInvoker("inv-1"))
++	for name, c := range map[string]*tls.Conn{"HTTP/1.1": h1, "HTTP/2": h2} {
++		require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
++		_, err := io.ReadAll(c)
++		var netErr net.Error
++		require.False(t, errors.As(err, &netErr) && netErr.Timeout(), name+": not closed")
++	}
++	// The other connections go on.
++	for _, c := range []*tls.Conn{other, nrf} {
++		_, err := fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: nef\r\n\r\n")
++		require.NoError(t, err)
++		require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
++		line := make([]byte, 12)
++		_, err = io.ReadFull(c, line)
++		require.NoError(t, err)
++		require.Equal(t, "HTTP/1.1 204", string(line))
++	}
++	require.Zero(t, conns.CloseInvoker("nrf"))
++	// A connection that its client closes is forgotten.
++	require.NoError(t, other.Close())
++	eventually("the closed connection forgotten", func() bool { return conns.Count("inv-2") == 0 })
++	eventually("only the connection of the NRF", func() bool { return conns.Len() == 1 })
++}
++
++func TestCapifInvokerOfConn(t *testing.T) {
++	// Without the TLS of the process, no client is of the CA of the API
++	// invokers.
++	_, ok := capifInvokerOfConn(nil)
++	require.False(t, ok)
++	_, ok = capifInvokerOfConn(newTestPKI(t, "CA").state(t, "inv-1"))
++	require.False(t, ok)
++}
+diff --git a/internal/sbi/consumer/ccf_service.go b/internal/sbi/consumer/ccf_service.go
+index ad458e3..0bbcce0 100644
+--- a/internal/sbi/consumer/ccf_service.go
++++ b/internal/sbi/consumer/ccf_service.go
+@@ -3,9 +3,14 @@ package consumer
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"net/http"
++	"net/url"
++	"path"
++	"strings"
+ 	"sync"
+ 
++	"github.com/free5gc/openapi/capif/Events"
+ 	"github.com/free5gc/openapi/capif/PublishService"
+ 	"github.com/free5gc/openapi/capif/Security"
+ 	"github.com/free5gc/openapi/models"
+@@ -20,6 +25,7 @@ type ccfService struct {
+ 	mu              sync.RWMutex
+ 	publishClients  map[string]*PublishService.APIClient
+ 	securityClients map[string]*Security.APIClient
++	eventsClients   map[string]*Events.APIClient
+ }
+ 
+ func (s *ccfService) publishClient(uri string) *PublishService.APIClient {
+@@ -60,6 +66,25 @@ func (s *ccfService) securityClient(uri string) *Security.APIClient {
+ 	return client
+ }
+ 
++func (s *ccfService) eventsClient(uri string) *Events.APIClient {
++	s.mu.RLock()
++	client, ok := s.eventsClients[uri]
++	s.mu.RUnlock()
++	if ok {
++		return client
++	}
++	cfg := Events.NewConfiguration()
++	cfg.SetBasePath(uri)
++	cfg.SetMetrics(sbi_metrics.SbiMetricHook)
++	cfg.SetHTTPClient(http.DefaultClient)
++	client = Events.NewAPIClient(cfg)
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.eventsClients[uri] = client
++	return client
++}
++
+ // PublishServiceAPI publishes d for the API publishing function apfId at
+ // the CAPIF core function at uri (Publish_Service_API, 3GPP TS 29.222
+ // clause 5.3.2.2) and returns the API identifier it assigned.
+@@ -103,3 +128,46 @@ func (s *ccfService) ObtainApiInvokerInfo(ctx context.Context, uri, apiInvokerId
+ 	}
+ 	return rsp.ServiceSecurity, nil
+ }
++
++// SubscribeEvents subscribes subscriberId to CAPIF events at the CAPIF core
++// function at uri (Subscribe_Event, 3GPP TS 29.222 clause 5.4.2.2) and
++// returns the subscription identifier, the last segment of the Location of
++// the resource (clause 8.3.2.2.3.1), with the subscription as created.
++func (s *ccfService) SubscribeEvents(ctx context.Context, uri, subscriberId string,
++	sub models.CapifEventSubscription,
++) (string, models.CapifEventSubscription, error) {
++	rsp, err := s.eventsClient(uri).CAPIFEventsSubscriptionsCollectionApi.CreateEventSubsc(ctx,
++		&Events.CreateEventSubscRequest{SubscriberId: &subscriberId, EventSubscription: &sub})
++	if err != nil {
++		return "", models.CapifEventSubscription{}, err
++	}
++	id, err := subscriptionId(rsp.Location, subscriberId)
++	if err != nil {
++		return "", models.CapifEventSubscription{}, err
++	}
++	return id, rsp.EventSubscription, nil
++}
++
++// subscriptionId takes the subscription identifier from the Location of an
++// "Individual CAPIF Events Subscription",
++// {apiRoot}/capif-events/v1/{subscriberId}/subscriptions/{subscriptionId}.
++func subscriptionId(location, subscriberId string) (string, error) {
++	u, err := url.Parse(location)
++	if err != nil || location == "" {
++		return "", fmt.Errorf("no Location of the subscription in the answer of the CAPIF core function: %q",
++			location)
++	}
++	dir, id := path.Split(u.Path)
++	if id == "" || !strings.HasSuffix(dir, "/capif-events/v1/"+subscriberId+"/subscriptions/") {
++		return "", fmt.Errorf("the Location of the subscription is not understood: %q", location)
++	}
++	return id, nil
++}
++
++// UnsubscribeEvents deletes a subscription to CAPIF events (Unsubscribe_Event,
++// 3GPP TS 29.222 clause 5.4.2.3).
++func (s *ccfService) UnsubscribeEvents(ctx context.Context, uri, subscriberId, subscriptionId string) error {
++	_, err := s.eventsClient(uri).IndividualCAPIFEventsSubscriptionDocumentApi.DeleteIndEventSubsc(ctx,
++		&Events.IndEventSubscRequest{SubscriberId: &subscriberId, SubscriptionId: &subscriptionId})
++	return err
++}
+diff --git a/internal/sbi/consumer/ccf_service_test.go b/internal/sbi/consumer/ccf_service_test.go
+new file mode 100644
+index 0000000..d63b50c
+--- /dev/null
++++ b/internal/sbi/consumer/ccf_service_test.go
+@@ -0,0 +1,31 @@
++package consumer
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// TestSubscriptionId covers the identifier of a subscription to CAPIF events
++// in the Location of the resource (3GPP TS 29.222 clause 8.3.2.2.3.1).
++func TestSubscriptionId(t *testing.T) {
++	for location, want := range map[string]string{
++		"https://ccf.example.org:8020/capif-events/v1/nef-aef/subscriptions/0d6f": "0d6f",
++		"/capif-events/v1/nef-aef/subscriptions/0d6f":                             "0d6f",
++		"https://ccf.example.org/root/capif-events/v1/nef-aef/subscriptions/0d6f": "0d6f",
++	} {
++		id, err := subscriptionId(location, "nef-aef")
++		require.NoError(t, err, location)
++		require.Equal(t, want, id, location)
++	}
++	for _, location := range []string{
++		"",
++		"https://ccf.example.org:8020/capif-events/v1/other-aef/subscriptions/0d6f",
++		"https://ccf.example.org:8020/capif-events/v1/nef-aef/subscriptions/",
++		"https://ccf.example.org:8020/published-apis/v1/nef-apf/service-apis/0d6f",
++		"%zz",
++	} {
++		_, err := subscriptionId(location, "nef-aef")
++		require.Error(t, err, location)
++	}
++}
+diff --git a/internal/sbi/consumer/consumer.go b/internal/sbi/consumer/consumer.go
+index 2ae1198..1efd9b2 100644
+--- a/internal/sbi/consumer/consumer.go
++++ b/internal/sbi/consumer/consumer.go
+@@ -5,6 +5,7 @@ import (
+ 	"github.com/free5gc/nef/pkg/app"
+ 	"github.com/free5gc/openapi"
+ 	Naanf_AKMA "github.com/free5gc/openapi/aanf/AKMA"
++	"github.com/free5gc/openapi/capif/Events"
+ 	"github.com/free5gc/openapi/capif/PublishService"
+ 	"github.com/free5gc/openapi/capif/Security"
+ 	"github.com/free5gc/openapi/nrf/NFDiscovery"
+@@ -66,6 +67,7 @@ func NewConsumer(nef nef) (*Consumer, error) {
+ 		consumer:        c,
+ 		publishClients:  make(map[string]*PublishService.APIClient),
+ 		securityClients: make(map[string]*Security.APIClient),
++		eventsClients:   make(map[string]*Events.APIClient),
+ 	}
+ 	return c, nil
+ }
+diff --git a/internal/sbi/processor/capif.go b/internal/sbi/processor/capif.go
+index fda5a06..302b7fd 100644
+--- a/internal/sbi/processor/capif.go
++++ b/internal/sbi/processor/capif.go
+@@ -8,9 +8,12 @@ import (
+ 	"encoding/pem"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"net/http"
+ 	"net/netip"
++	"net/url"
+ 	"regexp"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+@@ -50,6 +53,32 @@ var errCapifUnknownInvoker = errors.New("API invoker unknown at the CAPIF core f
+ // supportedFeaturesPattern is the SupportedFeatures type of 3GPP TS 29.571.
+ var supportedFeaturesPattern = regexp.MustCompile(`^[A-Fa-f0-9]*$`)
+ 
++// capifEvents are the CAPIF events of the subscription of the NEF: the end of
++// an API invoker at the CAPIF core function (3GPP TS 33.122 clause 6.8 step 7;
++// TS 23.222 clause 8.23.3), and why it is gone.
++var capifEvents = []models.CapifEvent{
++	models.CapifEvent_API_INVOKER_OFFBOARDED,
++	models.CapifEvent_API_INVOKER_AUTHORIZATION_REVOKED,
++}
++
++var capifGoneReasons = map[models.CapifEvent]string{
++	models.CapifEvent_API_INVOKER_OFFBOARDED:            nef_context.CapifGoneOffboarded,
++	models.CapifEvent_API_INVOKER_AUTHORIZATION_REVOKED: nef_context.CapifGoneRevoked,
++}
++
++// capifGoneDescriptions say why the access tokens of an API invoker gone are
++// refused: the error_description of RFC 6750 clause 3 (3GPP TS 33.122
++// Annex C.5).
++var capifGoneDescriptions = map[string]string{
++	nef_context.CapifGoneOffboarded: "the API invoker is offboarded",
++	nef_context.CapifGoneRevoked:    "the authorization of the API invoker is revoked",
++}
++
++// capifEnhancedEventReport is the feature Enhanced_event_report of
++// CAPIF_Events_API, number 3 (3GPP TS 29.222 table 8.3.6-1): with it, the
++// notifications name the API invokers in eventDetail.
++const capifEnhancedEventReport = "4"
++
+ type capifResult int
+ 
+ const (
+@@ -153,6 +182,15 @@ func (p *Processor) capifAuthorize(c *gin.Context, raw string) capifResult {
+ 	case claims.ClientId == "" || claims.Iss != claims.ClientId:
+ 		return capifInvalidToken(c, claims.ClientId, "iss and client_id are not the same API invoker")
+ 	}
++	// TS 33.122 clause 6.8 step 8 and Annex C.5: the access tokens of an API
++	// invoker offboarded or revoked are no longer valid.
++	if reason, gone := capif.Gone(claims.ClientId); gone {
++		description := capifGoneDescriptions[reason]
++		logger.CapifLog.Warnf("Access token of API invoker %q refused: %s", claims.ClientId, description)
++		writeBearerChallenge(c, http.StatusUnauthorized,
++			`Bearer error="invalid_token", error_description="`+description+`"`, "access token refused: "+description)
++		return capifRefused
++	}
+ 	// The access token is of the API invoker of the client certificate: its CN
+ 	// (3GPP TS 29.222 table 8.4.4.2.5-1; TS 33.122 clause 6.5.2.3 step 5).
+ 	if cert := sbitls.PeerCertificate(c.Request.TLS); cert != nil && cert.Subject.CommonName != claims.ClientId {
+@@ -311,6 +349,17 @@ func (p *Processor) CheckAuthentication(c *gin.Context, req *models.CapifCheckAu
+ 		})
+ 		return
+ 	}
++	// An API invoker offboarded or revoked (3GPP TS 33.122 clause 6.8 step 8).
++	if reason, gone := p.Context().Capif.Gone(req.ApiInvokerId); gone {
++		description := capifGoneDescriptions[reason]
++		logger.CapifLog.Warnf("check-authentication of API invoker %s refused: %s", req.ApiInvokerId, description)
++		WriteAkmaProblem(c, &models.ProblemDetails{
++			Title:  "Forbidden",
++			Status: http.StatusForbidden,
++			Detail: description,
++		})
++		return
++	}
+ 	inv, err := p.capifInvoker(c.Request.Context(), req.ApiInvokerId)
+ 	switch {
+ 	case errors.Is(err, errCapifUnknownInvoker):
+@@ -423,6 +472,7 @@ func (p *Processor) RunCapifPublication(ctx context.Context) {
+ 		if err == nil {
+ 			p.Context().Capif.SetApiId(apiId)
+ 			logger.CapifLog.Infof("%s published at the CCF as %s", factory.ServiceAkma, apiId)
++			p.runCapifSubscription(ctx)
+ 			return
+ 		}
+ 		if attempt == 1 {
+@@ -439,6 +489,190 @@ func (p *Processor) RunCapifPublication(ctx context.Context) {
+ 	}
+ }
+ 
++// capifNotificationDestination is where the CAPIF core function notifies
++// CAPIF events to the NEF: its SBI server, at the address of the published
++// interface (3GPP TS 29.222 table 8.3.4.2.2-1).
++func capifNotificationDestination(cfg *factory.Config) string {
++	itf := cfg.Capif().Interface
++	host := itf.Fqdn
++	if host == "" {
++		host = itf.Ipv4Addr
++	}
++	return cfg.SbiScheme() + "://" + net.JoinHostPort(host, strconv.Itoa(itf.Port)) +
++		factory.CapifNotifyResUriPrefix + "/events"
++}
++
++// enhancedEventReport reports whether supported features of CAPIF_Events_API
++// have Enhanced_event_report (3GPP TS 29.571 table 5.2.2-1: the last hexadecimal
++// digit has the features 1 to 4).
++func enhancedEventReport(features string) bool {
++	if features == "" {
++		return false
++	}
++	v, err := strconv.ParseUint(features[len(features)-1:], 16, 8)
++	return err == nil && v&4 != 0
++}
++
++func capifEventNames(events []models.CapifEvent) string {
++	names := make([]string, len(events))
++	for i, e := range events {
++		names[i] = string(e)
++	}
++	return strings.Join(names, ", ")
++}
++
++// runCapifSubscription subscribes the NEF, as API exposing function, to the
++// end of the API invokers at the CAPIF core function (Subscribe_Event, 3GPP
++// TS 29.222 clause 5.4.2.2; TS 33.122 clause 6.8 step 7), with an empty filter
++// for each event, trying again every capifRetryInterval until it succeeds or
++// ctx ends.
++func (p *Processor) runCapifSubscription(ctx context.Context) {
++	cfg := p.Config().Capif()
++	sub := models.CapifEventSubscription{
++		Events:                  capifEvents,
++		EventFilters:            make([]models.CapifEventFilter, len(capifEvents)),
++		NotificationDestination: capifNotificationDestination(p.Config()),
++		SupportedFeatures:       capifEnhancedEventReport,
++	}
++	for attempt := 1; ; attempt++ {
++		id, created, err := p.Consumer().SubscribeEvents(ctx, cfg.CcfUri, cfg.AefId, sub)
++		if err == nil {
++			p.Context().Capif.SetSubscriptionId(id)
++			logger.CapifLog.Infof("Subscribed at the CCF to %s as %s", capifEventNames(capifEvents), id)
++			if !enhancedEventReport(created.SupportedFeatures) {
++				logger.CapifLog.Warnf("The CCF does not support Enhanced_event_report (features %q): "+
++					"its notifications will not name the API invokers", created.SupportedFeatures)
++			}
++			return
++		}
++		if attempt == 1 {
++			logger.CapifLog.Warnf("Subscription at the CCF to %s failed, trying again every %s: %v",
++				capifEventNames(capifEvents), capifRetryInterval, err)
++		} else {
++			logger.CapifLog.Debugf("Subscription at the CCF failed: %v", err)
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(capifRetryInterval):
++		}
++	}
++}
++
++// CapifUnsubscribe deletes the subscription of the NEF to CAPIF events
++// (Unsubscribe_Event, 3GPP TS 29.222 clause 5.4.2.3).
++func (p *Processor) CapifUnsubscribe() {
++	capif := p.Context().Capif
++	if capif == nil {
++		return
++	}
++	id := capif.TakeSubscriptionId()
++	if id == "" {
++		return
++	}
++	cfg := p.Config().Capif()
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	if err := p.Consumer().UnsubscribeEvents(ctx, cfg.CcfUri, cfg.AefId, id); err != nil {
++		logger.CapifLog.Warnf("Deletion of the subscription %s at the CCF failed: %v", id, err)
++		return
++	}
++	logger.CapifLog.Infof("Subscription %s at the CCF deleted", id)
++}
++
++// CheckCcfClient lets only the CAPIF core function on: a client certificate
++// of the CA of the operator, valid for the host of capif.ccfUri (3GPP
++// TS 33.122 clause 6.6). It answers 403 to any other client.
++func (p *Processor) CheckCcfClient(c *gin.Context) bool {
++	state := c.Request.TLS
++	cert := sbitls.PeerCertificate(state)
++	ok := cert != nil && len(state.VerifiedChains) > 0 && !sbitls.IsExtraClient(state)
++	if ok {
++		u, err := url.Parse(p.Config().Capif().CcfUri)
++		ok = err == nil && cert.VerifyHostname(u.Hostname()) == nil
++	}
++	if ok {
++		return true
++	}
++	who := "no client certificate"
++	if cert != nil {
++		who = "certificate of " + cert.Subject.CommonName
++	}
++	logger.CapifLog.Warnf("CAPIF event notification refused: not the CCF (%s)", who)
++	WriteAkmaProblem(c, &models.ProblemDetails{
++		Title:  "Forbidden",
++		Status: http.StatusForbidden,
++		Detail: "the client is not the CAPIF core function",
++	})
++	return false
++}
++
++// CapifEventNotification serves a notification of CAPIF events to the NEF
++// (Notify_Event, 3GPP TS 29.222 clauses 5.4.2.4 and 8.3.3). For each API
++// invoker offboarded or revoked, before it answers, the NEF deletes its data,
++// refuses its access tokens and closes its TLS connections on CAPIF-2e
++// (3GPP TS 33.122 clause 6.8 steps 8 to 10).
++func (p *Processor) CapifEventNotification(c *gin.Context, n *models.CapifEventNotification) {
++	capif := p.Context().Capif
++	refuse := func(pd *models.ProblemDetails) {
++		reason := pd.Detail
++		if len(pd.InvalidParams) > 0 {
++			reason = pd.InvalidParams[0].Param + ": " + pd.InvalidParams[0].Reason
++		}
++		logger.CapifLog.Warnf("CAPIF event notification refused: %d %s, %s", pd.Status, pd.Cause, reason)
++		WriteAkmaProblem(c, pd)
++	}
++	switch {
++	case n.SubscriptionId == "":
++		refuse(capifBadRequest("MANDATORY_IE_MISSING", "/subscriptionId", "required"))
++		return
++	case n.SubscriptionId != capif.SubscriptionId():
++		// 3GPP TS 29.500 table 5.2.7.2-1.
++		refuse(&models.ProblemDetails{
++			Title:  "Not Found",
++			Status: http.StatusNotFound,
++			Cause:  "SUBSCRIPTION_NOT_FOUND",
++			Detail: "not a subscription of the NEF: " + n.SubscriptionId,
++		})
++		return
++	case n.Events == "":
++		refuse(capifBadRequest("MANDATORY_IE_MISSING", "/events", "required"))
++		return
++	}
++	reason, ok := capifGoneReasons[n.Events]
++	if !ok {
++		refuse(capifBadRequest("MANDATORY_IE_INCORRECT", "/events", "not an event of the subscription"))
++		return
++	}
++	if n.EventDetail == nil || len(n.EventDetail.ApiInvokerIds) == 0 {
++		refuse(capifBadRequest("MANDATORY_IE_MISSING", "/eventDetail/apiInvokerIds", "required"))
++		return
++	}
++	for i, id := range n.EventDetail.ApiInvokerIds {
++		if id == "" {
++			refuse(capifBadRequest("MANDATORY_IE_INCORRECT", fmt.Sprintf("/eventDetail/apiInvokerIds/%d", i),
++				"empty"))
++			return
++		}
++	}
++	what := map[string]string{
++		nef_context.CapifGoneOffboarded: "offboarded",
++		nef_context.CapifGoneRevoked:    "authorization revoked",
++	}[reason]
++	seen := make(map[string]bool)
++	for _, id := range n.EventDetail.ApiInvokerIds {
++		if seen[id] {
++			continue
++		}
++		seen[id] = true
++		capif.SetGone(id, reason)
++		closed := capif.Conns.CloseInvoker(id)
++		logger.CapifLog.Infof("API invoker %s %s (CCF event): data deleted, %d TLS connections closed",
++			id, what, closed)
++	}
++	c.Status(http.StatusNoContent)
++}
++
+ // CapifUnpublish withdraws the AKMA API from the CAPIF core function
+ // (Unpublish_Service_API, 3GPP TS 29.222 clause 5.3.2.3).
+ func (p *Processor) CapifUnpublish() {
+diff --git a/internal/sbi/processor/capif_events_test.go b/internal/sbi/processor/capif_events_test.go
+new file mode 100644
+index 0000000..76a85a1
+--- /dev/null
++++ b/internal/sbi/processor/capif_events_test.go
+@@ -0,0 +1,167 @@
++package processor
++
++import (
++	"bytes"
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"testing"
++	"time"
++
++	nef_context "github.com/free5gc/nef/internal/context"
++	"github.com/free5gc/nef/internal/logger"
++	"github.com/free5gc/nef/pkg/factory"
++	"github.com/free5gc/openapi/models"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"gopkg.in/h2non/gock.v1"
++)
++
++// capifSubscription is the subscription of the NEF to CAPIF events (3GPP
++// TS 29.222 table 8.3.4.2.2-1), as the CAPIF core function receives it.
++func capifSubscription() models.CapifEventSubscription {
++	return models.CapifEventSubscription{
++		Events: []models.CapifEvent{
++			models.CapifEvent_API_INVOKER_OFFBOARDED,
++			models.CapifEvent_API_INVOKER_AUTHORIZATION_REVOKED,
++		},
++		EventFilters:            []models.CapifEventFilter{{}, {}},
++		NotificationDestination: "http://192.0.2.1:8000/capif-notify/v1/events",
++		SupportedFeatures:       "4",
++	}
++}
++
++func subscribeStub() *gock.Request {
++	return gock.New(capifCcfUri + "/capif-events/v1").
++		Post("/nef-aef/subscriptions").
++		MatchType("json").
++		JSON(capifSubscription())
++}
++
++func captureLog(t *testing.T) *bytes.Buffer {
++	t.Helper()
++	var buf bytes.Buffer
++	out := logger.Log.Out
++	logger.Log.SetOutput(&buf)
++	t.Cleanup(func() { logger.Log.SetOutput(out) })
++	return &buf
++}
++
++// TestCapifEventSubscription covers the subscription of the NEF to the end
++// of the API invokers, again after a failure, and its deletion (3GPP
++// TS 29.222 clauses 5.4.2.2 and 5.4.2.3; TS 33.122 clause 6.8 step 7).
++func TestCapifEventSubscription(t *testing.T) {
++	setCapif(t, true)
++	interval := capifRetryInterval
++	capifRetryInterval = 10 * time.Millisecond
++	defer func() { capifRetryInterval = interval }()
++	buf := captureLog(t)
++	capif := nefApp.Context().Capif
++
++	require.Equal(t, "http://192.0.2.1:8000/capif-notify/v1/events", capifNotificationDestination(nefApp.Config()))
++	// No answer; then a Location that is not of a subscription; then the
++	// subscription.
++	subscribeStub().Reply(http.StatusServiceUnavailable)
++	subscribeStub().Reply(http.StatusCreated).
++		SetHeader("Location", capifCcfUri+"/published-apis/v1/nef-apf/service-apis/api-1").
++		JSON(capifSubscription())
++	subscribeStub().Reply(http.StatusCreated).
++		SetHeader("Location", capifCcfUri+"/capif-events/v1/nef-aef/subscriptions/sub-1").
++		JSON(capifSubscription())
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	nefApp.Processor().runCapifSubscription(ctx)
++	require.NoError(t, ctx.Err())
++	require.Equal(t, "sub-1", capif.SubscriptionId())
++	logs := buf.String()
++	require.Equal(t, 1, strings.Count(logs,
++		"Subscription at the CCF to API_INVOKER_OFFBOARDED, API_INVOKER_AUTHORIZATION_REVOKED failed"))
++	require.Contains(t, logs, "Subscribed at the CCF to API_INVOKER_OFFBOARDED, API_INVOKER_AUTHORIZATION_REVOKED as sub-1")
++	require.NotContains(t, logs, "Enhanced_event_report")
++
++	// The deletion, at the end, before the withdrawal of the publication.
++	gock.New(capifCcfUri + "/capif-events/v1").
++		Delete("/nef-aef/subscriptions/sub-1").
++		Reply(http.StatusNoContent)
++	nefApp.Processor().CapifUnsubscribe()
++	require.Contains(t, buf.String(), "Subscription sub-1 at the CCF deleted")
++	require.Empty(t, capif.SubscriptionId())
++	nefApp.Processor().CapifUnsubscribe()
++	require.Equal(t, 1, strings.Count(buf.String(), "at the CCF deleted"))
++
++	// A CAPIF core function without Enhanced_event_report.
++	created := capifSubscription()
++	created.SupportedFeatures = "0"
++	subscribeStub().Reply(http.StatusCreated).
++		SetHeader("Location", capifCcfUri+"/capif-events/v1/nef-aef/subscriptions/sub-2").
++		JSON(created)
++	nefApp.Processor().runCapifSubscription(ctx)
++	require.Contains(t, buf.String(), `The CCF does not support Enhanced_event_report (features "0")`)
++	gock.New(capifCcfUri + "/capif-events/v1").
++		Delete("/nef-aef/subscriptions/sub-2").
++		Reply(http.StatusNotFound)
++	nefApp.Processor().CapifUnsubscribe()
++	require.Contains(t, buf.String(), "Deletion of the subscription sub-2 at the CCF failed")
++
++	// The subscription stops with the NEF.
++	ctx, cancel = context.WithCancel(context.Background())
++	go func() {
++		time.Sleep(50 * time.Millisecond)
++		cancel()
++	}()
++	done := make(chan struct{})
++	go func() {
++		nefApp.Processor().runCapifSubscription(ctx)
++		close(done)
++	}()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the subscription did not stop")
++	}
++	require.Empty(t, capif.SubscriptionId())
++}
++
++func TestEnhancedEventReport(t *testing.T) {
++	for features, want := range map[string]bool{
++		"4": true, "c": true, "F": true, "104": true,
++		"": false, "0": false, "3": false, "40": false, "x": false,
++	} {
++		require.Equal(t, want, enhancedEventReport(features), features)
++	}
++}
++
++// TestCapifGoneInvoker covers an API invoker that the CAPIF core function
++// notified as offboarded or revoked: its access token and its
++// check-authentication are refused (3GPP TS 33.122 clause 6.8 step 8 and
++// Annex C.5; RFC 6750 clause 3).
++func TestCapifGoneInvoker(t *testing.T) {
++	key := setCapif(t, true)
++	buf := captureLog(t)
++	capif := nefApp.Context().Capif
++	token := "Bearer " + capifToken(t, key, nil, capifClaims())
++
++	capif.SetGone(capifInvokerId, nef_context.CapifGoneOffboarded)
++	w, c, nrf := akmaAuthorize(token)
++	requireRefused(t, "offboarded", w, c, nrf, http.StatusUnauthorized,
++		`Bearer error="invalid_token", error_description="the API invoker is offboarded"`)
++	require.Contains(t, buf.String(), `Access token of API invoker "`+capifInvokerId+
++		`" refused: the API invoker is offboarded`)
++	capif.SetGone(capifInvokerId, nef_context.CapifGoneRevoked)
++	w, c, nrf = akmaAuthorize(token)
++	requireRefused(t, "revoked", w, c, nrf, http.StatusUnauthorized,
++		`Bearer error="invalid_token", error_description="the authorization of the API invoker is revoked"`)
++
++	// check-authentication: 403, without asking the CAPIF core function.
++	w = httptest.NewRecorder()
++	gc, _ := gin.CreateTestContext(w)
++	gc.Request = httptest.NewRequest(http.MethodPost, factory.AefSecurityResUriPrefix+"/check-authentication", nil)
++	nefApp.Processor().CheckAuthentication(gc,
++		&models.CapifCheckAuthenticationReq{ApiInvokerId: capifInvokerId, SupportedFeatures: "0"},
++		netip.MustParseAddr(akmaAfAddr))
++	gc.Writer.WriteHeaderNow()
++	require.Equal(t, http.StatusForbidden, w.Code)
++	require.Equal(t, "the authorization of the API invoker is revoked", akmaProblem(t, w).Detail)
++}
+diff --git a/internal/sbi/processor/capif_test.go b/internal/sbi/processor/capif_test.go
+index 914dfcc..6030a8a 100644
+--- a/internal/sbi/processor/capif_test.go
++++ b/internal/sbi/processor/capif_test.go
+@@ -597,6 +597,10 @@ func TestCapifPublication(t *testing.T) {
+ 	publish().Reply(http.StatusCreated).
+ 		SetHeader("Location", capifCcfUri+"/published-apis/v1/nef-apf/service-apis/api-1").
+ 		JSON(stored)
++	// The subscription to CAPIF events follows the publication.
++	subscribeStub().Reply(http.StatusCreated).
++		SetHeader("Location", capifCcfUri+"/capif-events/v1/nef-aef/subscriptions/sub-1").
++		JSON(capifSubscription())
+ 
+ 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 	defer cancel()
+@@ -605,6 +609,8 @@ func TestCapifPublication(t *testing.T) {
+ 	logs := buf.String()
+ 	require.Equal(t, 1, strings.Count(logs, "Publication of 3gpp-akma at the CCF failed"))
+ 	require.Contains(t, logs, "3gpp-akma published at the CCF as api-1")
++	require.Contains(t, logs, "Subscribed at the CCF to API_INVOKER_OFFBOARDED, API_INVOKER_AUTHORIZATION_REVOKED as sub-1")
++	require.Equal(t, "sub-1", nefApp.Context().Capif.TakeSubscriptionId())
+ 
+ 	gock.New(capifCcfUri + "/published-apis/v1").
+ 		Delete("/nef-apf/service-apis/api-1").
+diff --git a/internal/sbi/server.go b/internal/sbi/server.go
+index c066003..0e5b622 100644
+--- a/internal/sbi/server.go
++++ b/internal/sbi/server.go
+@@ -117,6 +117,12 @@ func NewServer(nef nef, tlsKeyLogPath string) (*Server, error) {
+ 	if s.Context().Capif != nil {
+ 		aefSecurityGroup := s.router.Group(factory.AefSecurityResUriPrefix)
+ 		applyRoutes(aefSecurityGroup, s.getAefSecurityRoutes())
++
++		// The notifications of CAPIF events, out of the OAuth2 of the NRF: the
++		// CAPIF core function is known by its certificate (3GPP TS 33.122
++		// clause 6.6).
++		capifNotifyGroup := s.router.Group(factory.CapifNotifyResUriPrefix)
++		applyRoutes(capifNotifyGroup, s.getCapifNotifyRoutes())
+ 	}
+ 
+ 	s.router.Use(cors.New(cors.Config{
+@@ -138,6 +144,9 @@ func NewServer(nef nef, tlsKeyLogPath string) (*Server, error) {
+ 		logger.InitLog.Errorf("Initialize HTTP server failed: %+v", err)
+ 		return nil, err
+ 	}
++	if capif := s.Context().Capif; capif != nil {
++		trackCapifConns(s.httpServer, capif.Conns, capifInvokerOfConn)
++	}
+ 
+ 	return s, nil
+ }
+diff --git a/internal/sbi/server_capif_test.go b/internal/sbi/server_capif_test.go
+index 78f1fbd..3c2bef0 100644
+--- a/internal/sbi/server_capif_test.go
++++ b/internal/sbi/server_capif_test.go
+@@ -111,11 +111,18 @@ func TestCapifRoutes(t *testing.T) {
+ 	w = post(s, factory.AefSecurityResUriPrefix+"/check-authentication", "", `{`)
+ 	require.Equal(t, http.StatusBadRequest, w.Code)
+ 
++	// The notifications of CAPIF events, out of the OAuth2 of the NRF: without
++	// the certificate of the CAPIF core function, 403.
++	w = post(s, factory.CapifNotifyResUriPrefix+"/events", "", `{}`)
++	require.Equal(t, http.StatusForbidden, w.Code)
++
+ 	// Without CAPIF.
+ 	s = newCapifServer(t, nil)
+ 	w = post(s, factory.AefSecurityResUriPrefix+"/check-authentication", "",
+ 		`{"apiInvokerId":"x","supportedFeatures":"0"}`)
+ 	require.Equal(t, http.StatusNotFound, w.Code)
++	w = post(s, factory.CapifNotifyResUriPrefix+"/events", "", `{}`)
++	require.Equal(t, http.StatusNotFound, w.Code)
+ 	w = post(s, factory.AkmaResUriPrefix+"/retrieve", "", `{}`)
+ 	require.NotEqual(t, http.StatusUnauthorized, w.Code, "OAuth2 of the NRF is off: the request goes on")
+ }
+diff --git a/pkg/factory/capif_test.go b/pkg/factory/capif_test.go
+index 43e0c88..28dca08 100644
+--- a/pkg/factory/capif_test.go
++++ b/pkg/factory/capif_test.go
+@@ -58,6 +58,8 @@ func TestCapifConfig(t *testing.T) {
+ 		"lifetime 500ms":      func(c *Capif) { c.InvokerInfoLifetime = "500ms" },
+ 		"CRL max age of 0":    func(c *Capif) { c.InvokerCrlMaxAge = "0s" },
+ 		"CRL max age in days": func(c *Capif) { c.InvokerCrlMaxAge = "1d" },
++		"retention 500ms":     func(c *Capif) { c.GoneInvokerRetention = "500ms" },
++		"retention in days":   func(c *Capif) { c.GoneInvokerRetention = "1d" },
+ 	} {
+ 		cfg := capifConfig(ServiceAkma)
+ 		change(cfg.Configuration.Capif)
+@@ -91,6 +93,19 @@ func TestCapifCrlMaxAge(t *testing.T) {
+ 	require.Equal(t, 5*time.Second, d)
+ }
+ 
++// TestCapifGoneInvokerRetention covers how long the access tokens of an API
++// invoker offboarded or revoked are refused.
++func TestCapifGoneInvokerRetention(t *testing.T) {
++	c := capifConfig(ServiceAkma).Configuration.Capif
++	d, err := c.GetGoneInvokerRetention()
++	require.NoError(t, err)
++	require.Equal(t, time.Hour, d)
++	c.GoneInvokerRetention = "90m"
++	d, err = c.GetGoneInvokerRetention()
++	require.NoError(t, err)
++	require.Equal(t, 90*time.Minute, d)
++}
++
+ // TestAkmaSourceAddresses covers the source addresses of the AKMA policy: they
+ // are optional with CAPIF only.
+ func TestAkmaSourceAddresses(t *testing.T) {
+diff --git a/pkg/factory/config.go b/pkg/factory/config.go
+index 0468e5c..68447da 100644
+--- a/pkg/factory/config.go
++++ b/pkg/factory/config.go
+@@ -56,9 +56,16 @@ const (
+ 	// AefSecurityResUriPrefix is the AEF_Security_API of the NEF as API
+ 	// exposing function (3GPP TS 29.222 clause 9.1).
+ 	AefSecurityResUriPrefix = "/aef-security/v1"
++	// CapifNotifyResUriPrefix is where the NEF, as subscriber of CAPIF
++	// events, receives the notifications of the CAPIF core function
++	// (3GPP TS 29.222 clause 8.3.3).
++	CapifNotifyResUriPrefix = "/capif-notify/v1"
+ 	// NefCapifDefaultInvokerInfoLifetime is how long the NEF keeps the data
+ 	// of an API invoker obtained from the CAPIF core function.
+ 	NefCapifDefaultInvokerInfoLifetime = 10 * time.Minute
++	// NefCapifDefaultGoneInvokerRetention is how long the NEF refuses the
++	// access tokens of an API invoker offboarded or revoked.
++	NefCapifDefaultGoneInvokerRetention = time.Hour
+ )
+ 
+ type Config struct {
+@@ -179,6 +186,12 @@ type Capif struct {
+ 	// AllowNrfTokens keeps the AKMA API open to the access tokens of the NRF,
+ 	// as when CAPIF is not used (3GPP TS 29.522 clause 6).
+ 	AllowNrfTokens bool `yaml:"allowNrfTokens,omitempty" valid:"optional"`
++	// GoneInvokerRetention is how long the NEF refuses the access tokens of an
++	// API invoker that the CAPIF core function notified as offboarded or
++	// revoked (3GPP TS 33.122 clause 6.8 step 8 and Annex C.5), a Go duration
++	// ("1h"). It has to exceed the lifetime of the access tokens of the CAPIF
++	// core function.
++	GoneInvokerRetention string `yaml:"goneInvokerRetention,omitempty" valid:"optional"`
+ }
+ 
+ type CapifInterface struct {
+@@ -221,6 +234,9 @@ func (c *Capif) validate() error {
+ 	if _, err := c.GetInvokerCrlMaxAge(); err != nil {
+ 		return err
+ 	}
++	if _, err := c.GetGoneInvokerRetention(); err != nil {
++		return err
++	}
+ 	return nil
+ }
+ 
+@@ -250,6 +266,19 @@ func (c *Capif) GetInvokerInfoLifetime() (time.Duration, error) {
+ 	return d, nil
+ }
+ 
++// GetGoneInvokerRetention returns how long the NEF refuses the access tokens
++// of an API invoker offboarded or revoked.
++func (c *Capif) GetGoneInvokerRetention() (time.Duration, error) {
++	if c.GoneInvokerRetention == "" {
++		return NefCapifDefaultGoneInvokerRetention, nil
++	}
++	d, err := time.ParseDuration(c.GoneInvokerRetention)
++	if err != nil || d < time.Second {
++		return 0, fmt.Errorf("invalid capif.goneInvokerRetention: a Go duration of at least 1s")
++	}
++	return d, nil
++}
++
+ type Logger struct {
+ 	Enable       bool   `yaml:"enable" valid:"type(bool)"`
+ 	Level        string `yaml:"level" valid:"required,in(trace|debug|info|warn|error|fatal|panic)"`
+diff --git a/pkg/service/init.go b/pkg/service/init.go
+index 495576c..0e50569 100644
+--- a/pkg/service/init.go
++++ b/pkg/service/init.go
+@@ -40,8 +40,8 @@ type NefApp struct {
+ 	proc          *processor.Processor
+ 	sbiServer     *sbi.Server
+ 	metricsServer *metrics.Server
+-	// capifDone is closed when the publication at the CAPIF core function
+-	// ends.
++	// capifDone is closed when the publication at the CAPIF core function,
++	// and the subscription to CAPIF events that follows it, end.
+ 	capifDone chan struct{}
+ }
+ 
+@@ -283,6 +283,7 @@ func (a *NefApp) terminateProcedure() {
+ 
+ 	if a.capifDone != nil {
+ 		<-a.capifDone
++		a.proc.CapifUnsubscribe()
+ 		a.proc.CapifUnpublish()
+ 	}
+ 

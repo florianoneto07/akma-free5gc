@@ -135,6 +135,11 @@ func TestRegisterNFInstanceProfile(t *testing.T) {
 	if len(s.IpEndPoints) != 1 || s.IpEndPoints[0].Ipv4Address != "192.168.16.130" || s.IpEndPoints[0].Port != 8000 {
 		t.Errorf("ipEndPoints = %+v", s.IpEndPoints)
 	}
+	// TS 29.500 cl. 6.6.2: the supported features registered, AKMA_GPSI_Support
+	// (TS 29.535 table 5.1.8-1).
+	if s.SupportedFeatures != "1" {
+		t.Errorf("supportedFeatures = %q, want 1", s.SupportedFeatures)
+	}
 	if got := s.AllowedOperationsPerNfType["AUSF"]; len(got) != 2 || got[1] != "naanf-akma:anchorkey" {
 		t.Errorf("allowedOperationsPerNfType of the AUSF = %v", got)
 	}

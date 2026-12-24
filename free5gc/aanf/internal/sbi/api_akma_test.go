@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -37,6 +38,7 @@ const (
 	afLocal  = "af1.akma.example.FF00000001" // authorized for afInstance
 	afRemote = "af2.akma.example.FF00000001" // authorized for af2Instance only
 	afNone   = "af3.akma.example.FF00000001" // not in the local policy
+	afGpsi   = "af7.akma.example.FF00000001" // authorized for afInstance, given the GPSI
 
 	aanfInstance = "b6f417f0-06fa-4c38-b291-33066f5a5fe7"
 	afInstance   = "2170454b-4cfa-406a-a77c-2137042b54b4"
@@ -111,6 +113,7 @@ func testConfig() *factory.Config {
 				AuthorizedAfs: []factory.AuthorizedAf{
 					{AfId: afLocal, NfInstanceIds: []string{afInstance}},
 					{AfId: afRemote, NfInstanceIds: []string{af2Instance}},
+					{AfId: afGpsi, NfInstanceIds: []string{afInstance}, UeId: factory.UeIdGpsi},
 				},
 			},
 		},
@@ -297,8 +300,10 @@ func TestRegisterFeatureNegotiation(t *testing.T) {
 	wantStatus(t, r, http.StatusOK)
 	var info models.AkmaKeyInfo
 	_ = json.Unmarshal(r.body, &info)
-	if info.SuppFeat != "0" {
-		t.Errorf("suppFeat = %q, want 0 (no optional feature supported)", info.SuppFeat)
+	// TS 29.500 cl. 6.6.2: of 1 and 2, the AAnF supports AKMA_GPSI_Support
+	// only (TS 29.535 table 5.1.8-1).
+	if info.SuppFeat != "1" {
+		t.Errorf("suppFeat = %q, want 1", info.SuppFeat)
 	}
 }
 
@@ -316,6 +321,12 @@ func TestRegisterBadRequests(t *testing.T) {
 		{"gpsi without AKMA_GPSI_Support", map[string]any{"gpsi": "msisdn-33612345678", "aKId": v.AKID["base64"], "kAkma": v.KAkma},
 			"MANDATORY_IE_MISSING", []string{"/supi"}},
 		{"supi and gpsi", map[string]any{"supi": v.Supi, "gpsi": "msisdn-33612345678", "aKId": v.AKID["base64"], "kAkma": v.KAkma},
+			"OPTIONAL_IE_INCORRECT", []string{"/gpsi"}},
+		// The registration with the SUPI only, also with AKMA_GPSI_Support
+		// (TS 33.535 cl. 6.1 step 4 and cl. 7.1.2).
+		{"gpsi in place of supi, with AKMA_GPSI_Support", map[string]any{"gpsi": "msisdn-33612345678", "aKId": v.AKID["base64"], "kAkma": v.KAkma, "suppFeat": "1"},
+			"MANDATORY_IE_MISSING", []string{"/supi"}},
+		{"supi and gpsi, with AKMA_GPSI_Support", map[string]any{"supi": v.Supi, "gpsi": "msisdn-33612345678", "aKId": v.AKID["base64"], "kAkma": v.KAkma, "suppFeat": "1"},
 			"OPTIONAL_IE_INCORRECT", []string{"/gpsi"}},
 		{"no aKId", map[string]any{"supi": v.Supi, "kAkma": v.KAkma},
 			"MANDATORY_IE_MISSING", []string{"/aKId"}},
@@ -387,6 +398,47 @@ func TestRetrieveApplicationKey(t *testing.T) {
 	}
 }
 
+// TestSupiTypes registers and retrieves the contexts of the SUPI types other
+// than IMSI (TS 23.003 cl. 2.2A): the AAnF keeps the SUPI as it comes, and the
+// realm of the A-KID is the one of the NAI (TS 23.003 cl. 2.2B). The K_AF is
+// the one of the oracle.
+func TestSupiTypes(t *testing.T) {
+	raw, err := os.ReadFile("../../../../shared/akma/testdata/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		SupiTypeVectors []vector `json:"supi_type_vectors"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil || len(f.SupiTypeVectors) == 0 {
+		t.Fatalf("no vectors of the SUPI types: %v", err)
+	}
+	for _, v := range f.SupiTypeVectors {
+		t.Run(v.Name, func(t *testing.T) {
+			e := newEnv(t)
+			e.v = v
+			r := e.register(nil)
+			wantStatus(t, r, http.StatusOK)
+			var info models.AkmaKeyInfo
+			if err := json.Unmarshal(r.body, &info); err != nil {
+				t.Fatal(err)
+			}
+			if info.Supi != v.Supi || info.AKId != v.AKID["base64"] {
+				t.Errorf("response AkmaKeyInfo = %+v", info)
+			}
+			r = e.retrieve(v.AfIDTransport, v.AKID["base64"])
+			wantStatus(t, r, http.StatusOK)
+			var rsp map[string]any
+			if err := json.Unmarshal(r.body, &rsp); err != nil {
+				t.Fatal(err)
+			}
+			if rsp["kaf"] != v.KAf || rsp["supi"] != v.Supi {
+				t.Errorf("kaf = %v, supi = %v; want the oracle vector", rsp["kaf"], rsp["supi"])
+			}
+		})
+	}
+}
+
 func TestRetrieveAnonymous(t *testing.T) {
 	e := newEnv(t)
 	wantStatus(t, e.register(nil), http.StatusOK)
@@ -427,7 +479,7 @@ func TestRetrieveAfNotAuthorized(t *testing.T) {
 			wantProblem(t, e.retrieve(af, e.v.AKID["base64"]), http.StatusForbidden, "")
 		})
 	}
-	// S15 of tls-sbi.md: the certificate of another AF.
+	// The certificate of another AF.
 	t.Run("the AF_ID of another AF", func(t *testing.T) {
 		e.peer = peerOf(t, af2Instance, "AF")
 		wantProblem(t, e.retrieve(afLocal, e.v.AKID["base64"]), http.StatusForbidden, "")
@@ -643,7 +695,7 @@ func TestOAuth2(t *testing.T) {
 			wantChallenge(t, r, `error="invalid_token"`)
 		})
 	}
-	// S12 of tls-sbi.md: the token of another producer.
+	// The token of another producer.
 	mismatch := map[string]string{
 		"audience of another":   ti.token(t, anchorKeyScopes, future, uuid.New().String()),
 		"audience another type": ti.token(t, anchorKeyScopes, future, "UDM"),
@@ -655,7 +707,7 @@ func TestOAuth2(t *testing.T) {
 			wantChallenge(t, r, `error="invalid_token"`)
 		})
 	}
-	// S11 of tls-sbi.md: the token of another NF instance.
+	// The token of another NF instance.
 	t.Run("sub of another certificate", func(t *testing.T) {
 		tok := ti.token(t, anchorKeyScopes, future, "AANF")
 		e.peer = peerOf(t, afInstance, "AF")
@@ -710,18 +762,20 @@ func wantChallenge(t *testing.T, r response, part string) {
 	}
 }
 
-// --- K_AF requested through the NEF (TS 33.535 cl. 6.3; nef.md cl. 4) ---
+// --- K_AF requested through the NEF (TS 33.535 cl. 6.3) ---
 
 func TestRetrieveViaNef(t *testing.T) {
 	e := newEnv(t)
 	wantStatus(t, e.register(nil), http.StatusOK)
 	nefs, err := aanf_context.NewNefPolicy([]factory.AuthorizedNef{
-		{NfInstanceIds: []string{nefInstance}, AfIds: []string{afRemote}},
+		{NfInstanceIds: []string{nefInstance}, AfIds: []string{afRemote, afGpsi}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.app.ctx.NefPolicy = nefs
+	g := &fakeGpsi{gpsi: "msisdn-5511999990001"}
+	e.app.proc.Gpsi = g
 	ti := newTokenIssuer(t)
 	e.useIssuer(ti)
 	ti.sub = nefInstance
@@ -746,6 +800,23 @@ func TestRetrieveViaNef(t *testing.T) {
 			t.Errorf("response %s", r.body)
 		}
 	})
+	// cl. 4.2.1 and cl. 6.3 step 4: the NEF gets the SUPI, also for an AF_ID
+	// that the local policy gives the GPSI inside the operator network.
+	t.Run("NEF for an AF_ID of the GPSI policy: the SUPI, no request to the UDM", func(t *testing.T) {
+		r := e.postJSON("/retrieve-applicationkey",
+			map[string]any{"afId": afGpsi, "aKId": e.v.AKID["base64"], "suppFeat": "1"}, token)
+		wantStatus(t, r, http.StatusOK)
+		var rsp models.AkmaAfKeyData
+		if err := json.Unmarshal(r.body, &rsp); err != nil {
+			t.Fatal(err)
+		}
+		if rsp.Supi != e.v.Supi || rsp.Gpsi != "" || rsp.SuppFeat != "1" {
+			t.Errorf("response %s", r.body)
+		}
+		if len(g.calls) != 0 {
+			t.Errorf("requests to the UDM: %v", g.calls)
+		}
+	})
 	t.Run("NEF with token, anonymous access", func(t *testing.T) {
 		r := retrieve(afRemote, true, token)
 		wantStatus(t, r, http.StatusOK)
@@ -763,7 +834,7 @@ func TestRetrieveViaNef(t *testing.T) {
 			t.Errorf("SUPI without the scope: %s", r.body)
 		}
 	})
-	// S14 of tls-sbi.md.
+	// The scope of the service only.
 	t.Run("token of the service only", func(t *testing.T) {
 		header := map[string]string{"Authorization": ti.token(t, "naanf-akma", future, "AANF")}
 		r := retrieve(afRemote, false, header)
@@ -944,5 +1015,126 @@ func rawH2Post(t *testing.T, addr, path string, headers [][2]string, data []byte
 		case *http2.GoAwayFrame:
 			t.Fatalf("GOAWAY: %v", f.ErrCode)
 		}
+	}
+}
+
+// fakeGpsi is the UDM of the GPSI (TS 33.535 cl. 6.2.1 steps 3 and 4).
+type fakeGpsi struct {
+	gpsi  string
+	err   error
+	calls []string
+}
+
+func (f *fakeGpsi) GpsiOf(_ context.Context, supi, afId string) (string, error) {
+	f.calls = append(f.calls, supi+" "+afId)
+	return f.gpsi, f.err
+}
+
+// The GPSI to the AF whose local policy gives it the GPSI, with
+// AKMA_GPSI_Support (TS 33.535 cl. 6.2.1 steps 3, 4 and 8; TS 29.535
+// cl. 4.2.2.3.2 and table 5.1.8-1), and the refusals when it cannot go.
+func TestRetrieveGpsi(t *testing.T) {
+	e := newEnv(t)
+	wantStatus(t, e.register(nil), http.StatusOK)
+	g := &fakeGpsi{gpsi: "msisdn-5511999990001"}
+	e.app.proc.Gpsi = g
+	aKId := e.v.AKID["base64"]
+	retrieve := func(body map[string]any) (response, map[string]any) {
+		t.Helper()
+		r := e.postJSON("/retrieve-applicationkey", body, nil)
+		var raw map[string]any
+		if r.status == http.StatusOK {
+			if err := json.Unmarshal(r.body, &raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return r, raw
+	}
+
+	t.Run("the GPSI, without the SUPI", func(t *testing.T) {
+		g.calls = nil
+		r, raw := retrieve(map[string]any{"afId": afGpsi, "aKId": aKId, "suppFeat": "1"})
+		wantStatus(t, r, http.StatusOK)
+		if raw["gpsi"] != "msisdn-5511999990001" || raw["supi"] != nil || raw["suppFeat"] != "1" || raw["kaf"] == nil {
+			t.Errorf("answer %s", r.body)
+		}
+		if len(g.calls) != 1 || g.calls[0] != e.v.Supi+" "+afGpsi {
+			t.Errorf("requests to the UDM: %v", g.calls)
+		}
+		af, _ := afid.Parse(afGpsi)
+		if got := e.app.ctx.Store.AfGpsi(e.v.Supi, af); got != "msisdn-5511999990001" {
+			t.Errorf("GPSI in the AKMA context = %q", got)
+		}
+	})
+
+	t.Run("without AKMA_GPSI_Support: 403 without cause, no request to the UDM", func(t *testing.T) {
+		g.calls = nil
+		for _, feat := range []any{nil, "0", "2"} {
+			body := map[string]any{"afId": afGpsi, "aKId": aKId}
+			if feat != nil {
+				body["suppFeat"] = feat
+			}
+			r, _ := retrieve(body)
+			wantProblem(t, r, http.StatusForbidden, "")
+		}
+		if len(g.calls) != 0 {
+			t.Errorf("requests to the UDM: %v", g.calls)
+		}
+	})
+
+	t.Run("anonymous: neither the SUPI nor the GPSI, no request to the UDM", func(t *testing.T) {
+		g.calls = nil
+		r, raw := retrieve(map[string]any{"afId": afGpsi, "aKId": aKId, "suppFeat": "1", "anonInd": true})
+		wantStatus(t, r, http.StatusOK)
+		if raw["gpsi"] != nil || raw["supi"] != nil {
+			t.Errorf("answer %s", r.body)
+		}
+		if len(g.calls) != 0 {
+			t.Errorf("requests to the UDM: %v", g.calls)
+		}
+	})
+
+	t.Run("an AF of the SUPI, with the feature: the SUPI", func(t *testing.T) {
+		g.calls = nil
+		r, raw := retrieve(map[string]any{"afId": afLocal, "aKId": aKId, "suppFeat": "1"})
+		wantStatus(t, r, http.StatusOK)
+		if raw["supi"] != e.v.Supi || raw["gpsi"] != nil || raw["suppFeat"] != "1" {
+			t.Errorf("answer %s", r.body)
+		}
+		if len(g.calls) != 0 {
+			t.Errorf("requests to the UDM: %v", g.calls)
+		}
+	})
+
+	t.Run("K_AKMA not present: before the UDM", func(t *testing.T) {
+		g.calls = nil
+		other := strings.Replace(aKId, "rid0000", "rid0001", 1)
+		r, _ := retrieve(map[string]any{"afId": afGpsi, "aKId": other, "suppFeat": "1"})
+		wantProblem(t, r, http.StatusForbidden, "K_AKMA_NOT_PRESENT")
+		if len(g.calls) != 0 {
+			t.Errorf("requests to the UDM: %v", g.calls)
+		}
+	})
+
+	failures := []struct {
+		name   string
+		err    error
+		status int
+		cause  string
+	}{
+		{"no GPSI for the AF", fmt.Errorf("%w: 404 DATA_NOT_FOUND", consumer.ErrNoGpsi), http.StatusForbidden, ""},
+		{"5xx of the UDM", fmt.Errorf("%w: 503", consumer.ErrUdmServerError), http.StatusBadGateway, "INBOUND_SERVER_ERROR"},
+		{"no answer of the UDM", fmt.Errorf("%w: timeout", consumer.ErrUdmNoAnswer), http.StatusGatewayTimeout, "TIMED_OUT_REQUEST"},
+		{"a refusal of the UDM", fmt.Errorf("%w: 400", consumer.ErrUdmRefused), http.StatusInternalServerError, "SYSTEM_FAILURE"},
+	}
+	for _, tc := range failures {
+		t.Run(tc.name, func(t *testing.T) {
+			g.gpsi, g.err = "", tc.err
+			r, _ := retrieve(map[string]any{"afId": afGpsi, "aKId": aKId, "suppFeat": "1"})
+			wantProblem(t, r, tc.status, tc.cause)
+			if strings.Contains(string(r.body), e.v.Supi) {
+				t.Errorf("the SUPI in the refusal: %s", r.body)
+			}
+		})
 	}
 }

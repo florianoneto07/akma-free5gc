@@ -2,15 +2,10 @@ package server
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,33 +15,25 @@ import (
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/aanf"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/config"
 	"github.com/florianoneto07/akma-free5gc/af/akmatls"
+	"github.com/florianoneto07/akma-free5gc/af/internal/pkitest"
 	"github.com/florianoneto07/akma-free5gc/af/ue/uaclient"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/kdf"
+	"github.com/free5gc/openapi/sbitls"
 )
 
-// testCert returns a certificate of the AF for name, self-signed, and a pool
-// that trusts it.
-func testCert(t *testing.T, name string) (tls.Certificate, *x509.CertPool) {
+// serveK2 serves af over TLS with a certificate for name, and returns the
+// address and a pool that trusts it.
+func serveK2(t *testing.T, af *testAF, name string) (string, *x509.CertPool) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, _ := x509.ParseCertificate(der)
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+	ca := pkitest.New(t)
+	stapler := sbitls.NewStapler(ca.Issue(name), ca.Cert, nil)
+	t.Cleanup(stapler.Close)
+	ts := httptest.NewUnstartedServer(af.srv.DigestTLS())
+	ts.Listener = tls.NewListener(ts.Listener, akmatls.ServerConfig(stapler))
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String(), ca.Pool
 }
 
 // TS 24.109 K.2 over TLS 1.3 and TLS 1.2: the AF_ID carries the cipher suite
@@ -60,17 +47,13 @@ func TestDigestTLS(t *testing.T) {
 		{tls.VersionTLS12, "af1.akma.example.010001C02B"},
 	} {
 		af := newTestAF(t, nil)
-		cert, pool := testCert(t, testFQDN)
-		ts := httptest.NewUnstartedServer(af.srv.DigestTLS())
-		ts.TLS = akmatls.ServerConfig(cert)
-		ts.StartTLS()
-		t.Cleanup(ts.Close)
+		addr, pool := serveK2(t, af, testFQDN)
 
 		var asked []string
 		cfg := akmatls.ClientConfig(testFQDN, pool)
 		cfg.MaxVersion = tc.max
 		s, err := uaclient.NewSession(uaclient.Config{
-			FQDN: testFQDN, Connect: ts.Listener.Addr().String(), Path: config.DefaultPath, TLS: cfg,
+			FQDN: testFQDN, Connect: addr, Path: config.DefaultPath, TLS: cfg,
 			Keys: func(_ context.Context, id afid.UaStarID) (string, kdf.Key, error) {
 				asked = append(asked, testFQDN+"."+id.String())
 				return testAKid, testKaf, nil
@@ -96,14 +79,10 @@ func TestDigestTLS(t *testing.T) {
 // another FQDN before sending anything of AKMA.
 func TestDigestTLSWrongCertificate(t *testing.T) {
 	af := newTestAF(t, nil)
-	cert, pool := testCert(t, "af2.akma.example")
-	ts := httptest.NewUnstartedServer(af.srv.DigestTLS())
-	ts.TLS = akmatls.ServerConfig(cert)
-	ts.StartTLS()
-	t.Cleanup(ts.Close)
+	addr, pool := serveK2(t, af, "af2.akma.example")
 	asked := false
 	s, err := uaclient.NewSession(uaclient.Config{
-		FQDN: testFQDN, Connect: ts.Listener.Addr().String(), Path: config.DefaultPath,
+		FQDN: testFQDN, Connect: addr, Path: config.DefaultPath,
 		TLS: akmatls.ClientConfig(testFQDN, pool),
 		Keys: func(context.Context, afid.UaStarID) (string, kdf.Key, error) {
 			asked = true

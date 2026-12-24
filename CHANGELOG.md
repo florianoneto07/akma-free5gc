@@ -1,8 +1,42 @@
 # Changelog
 
+## V4 — 2026-12-23
+
+Tested on free5GC v4.2.3 and UERANSIM v3.2.6 (commit `85a0fbf`): `af/scripts/e2e.sh` with 469 checks, none failed, none skipped, with OpenSSL 4.1 and libcoap as the independent clients. Not yet followed on a clean install. Upgrading from V3: [docs/install.md](docs/install.md#14-upgrading-from-v3).
+
+### Added
+
+- **OCSP and OCSP stapling** (TS 33.210 cl. 6.2.2 and 6.2.3; TS 33.310 cl. 6.1b):
+  - the service of `free5gc/crl/` is also an OCSP responder, for the CA of the operator and the CA of the CCF, each with a delegated responder;
+  - `openapi/0012`: each server staples the OCSP response of its certificate, and so does each client in TLS 1.3; the response of the peer is checked before the CRL;
+  - the certificates carry the address of the responder; the ones of the NFs, of the AAnF and of the internal server of the CCF also carry the TLS feature `status_request` (RFC 7633), and such a server without a good response is refused.
+- **CRL by LDAPv3**, the primary method of TS 33.310 cl. 6.1a: a read-only directory in the same service, its reader in `openapi/0013`, and the `ldap://` and `http://` names in the distribution point of the certificates.
+- **Revocation on K.2** (TS 33.222 cl. 5.3.1.0): `af/scripts/make-test-ca.sh` gives the CA of K.2 a CRL and an OCSP responder, and the same service runs on the AF host (`af/config/crlcfg.yaml`). The AF staples; `uaclient` checks the response or, without one, the CRL, which it gets from the address of the UE (`openapi/0014`). Without either, it refuses the AF before it sends the A-KID.
+- **CAPIF** ([docs/capif.md](docs/capif.md)):
+  - the events API of the CCF (TS 29.222 cl. 5.4), and CAPIF-5 for the API management function; the NEF subscribes to the API invokers that leave, and refuses them at once (`openapi/0011`, `nef/0010`, `config/0010`);
+  - the revocation of the authorization of an API invoker (TS 23.222 cl. 8.23), past the usage limit of the NEF or with `ccf revoke`; the AF receives the notification of the CCF (`nef/0011`, `config/0011`);
+  - the invocation logs and their auditing (TS 23.222 cl. 8.19 and 8.22; `nef/0012`, `config/0012`);
+  - `x5t#S256` in the tokens of the CCF, checked by the NEF with the certificate of their key (`openapi/0009`, `nef/0008`, `config/0008`).
+- **GPSI in place of the SUPI**, by local policy (TS 33.535 cl. 6.2.1 and 6.3):
+  - the UDM translates a SUPI into a GPSI of the UE, the External Identifier of one AF included (F10, F33; `openapi/0010`, `udr/0003`, `udm/0005`);
+  - the NEF gives it to an AF outside the operator network (`nef/0009`, `config/0009`), and the AAnF to an AF inside that supports `AKMA_GPSI_Support` (TS 29.535 table 5.1.8-1);
+  - `free5gc/scripts/provision-gpsi.sh` stores the identifiers of a subscriber.
+- **SUPI of the four types** (IMSI, NSI, GCI and GLI) in `shared/akma`, in the AUSF (`ausf/0006`), in the AAnF and in `seed`, with test vectors.
+- **NFKC in the ME** (TS 33.220 cl. B.2.1.2): UERANSIM patch `0006`, with utf8proc, which `af/scripts/patch-ueransim.sh` downloads and checks.
+- **Selection by the AF:** the AAnF by the Routing Indicator of the A-KID (`aanfList`), and the CCF by its home network (`domain` of each entry of `capif`).
+- **End-to-end script:** 469 checks instead of 333: OCSP, stapling and LDAPv3, the revocation on K.2 from the UE, the GPSI, the identities, and the events, the revocation, the logs and the auditing of CAPIF.
+- **Recommendations:** F32 to F34 in [docs/free5gc-fixes.md](docs/free5gc-fixes.md), nine more items in [docs/3gpp-recommendations.md](docs/3gpp-recommendations.md) (AQ to AT and AX to BB), UE-5 and UE-6 in [docs/ueransim-recommendations.md](docs/ueransim-recommendations.md). All checked again on 23 December 2026 in the latest versions.
+
+### Changed
+
+- `af/config/afcfg.yaml`: `aanfList` replaces `aanfUri`. `af/config/afcfg-capif.yaml`: `capif` is a list. The AF refuses the old forms.
+- The CA of K.2 has a P-384 key, and its certificates follow the profiles of TS 33.310 cl. 6.1. `uaclient` refuses a certificate without a CRL distribution point.
+- When an API invoker leaves the CCF, its access tokens stop working at once, not when they expire.
+- `free5gc/scripts/build-aanf.sh` and `build-ccf.sh` prepare `openapi` again when it is older than V4.
+
 ## V3 — 2026-11-12
 
-Tested on free5GC v4.2.3 and UERANSIM v3.2.6 (commit `85a0fbf`): `af/scripts/e2e.sh` with 333 checks, none failed, none skipped, with OpenSSL 4.1 and libcoap as the independent clients. Not yet followed on a clean install. Upgrading from V2: [docs/install.md](docs/install.md#14-upgrading-from-v2).
+Tested on free5GC v4.2.3 and UERANSIM v3.2.6 (commit `85a0fbf`): `af/scripts/e2e.sh` with 333 checks, none failed, none skipped, with OpenSSL 4.1 and libcoap as the independent clients. Not yet followed on a clean install. Upgrading from V2: [docs/install.md of V3](https://github.com/florianoneto07/akma-free5gc/blob/v3.0.0/docs/install.md#14-upgrading-from-v2).
 
 ### Added
 

@@ -76,10 +76,13 @@ func (s *Server) HTTPOnboard(c *gin.Context) {
 	c.Header("Location", s.externalRoot()+invokerManagementPrefix+"/onboardedInvokers/"+inv.Id)
 	util.WriteJSON(c, http.StatusCreated, rsp)
 	logger.CapifLog.Infof("API invoker %s onboarded, profile %s", inv.Id, profile.Name)
+	ctx.InvokerEvent(models.CapifEvent_API_INVOKER_ONBOARDED, inv)
 }
 
 // checkEnrolment checks the attributes of an onboarding request (TS 29.222
-// tables 8.4.4.2.2-1 and 8.4.4.2.5-1).
+// tables 8.4.4.2.2-1 and 8.4.4.2.5-1). The notification destination is an
+// https URI: the CCF checks the API invoker as an HTTPS server by its host,
+// in the certificate of the API invoker (TS 33.122 cl. 6.3.1.1).
 func checkEnrolment(req *models.CapifApiInvokerEnrolmentDetails) *models.ProblemDetails {
 	missing := func(param string) *models.ProblemDetails {
 		return util.Problem(http.StatusBadRequest, util.CauseMandatoryIEMissing, "", util.Param(param, "missing"))
@@ -94,9 +97,9 @@ func checkEnrolment(req *models.CapifApiInvokerEnrolmentDetails) *models.Problem
 		return missing("/onboardingInformation/apiInvokerPublicKey")
 	case req.NotificationDestination == "":
 		return missing("/notificationDestination")
-	case !isAbsoluteURI(req.NotificationDestination):
+	case !isHTTPSURI(req.NotificationDestination):
 		return util.Problem(http.StatusBadRequest, util.CauseMandatoryIEIncorrect, "",
-			util.Param("/notificationDestination", "not an absolute URI"))
+			util.Param("/notificationDestination", "not an absolute https URI"))
 	case req.SupportedFeatures == "":
 		// "shall be provided in the HTTP POST request" (table 8.4.4.2.2-1)
 		return missing("/supportedFeatures")
@@ -127,13 +130,15 @@ func (s *Server) apiList(profile factory.InvokerProfile) *models.CapifApiList {
 // {onboardingId} (TS 29.222 cl. 5.5.2.3 and 8.4.2.3.3.1), with the client
 // certificate of the API invoker. The CCF deletes the profile, the security
 // context and the onboarding secret (TS 33.122 cl. 6.8 step 3), and revokes
-// the certificate.
+// the certificate. Then it ends the event subscriptions of the API invoker and
+// notifies API_INVOKER_OFFBOARDED (cl. 6.8 step 7).
 func (s *Server) HTTPOffboard(c *gin.Context) {
 	id := c.Param("onboardingId")
 	if !requireInvoker(c, id) {
 		return
 	}
-	if !s.Context().Offboard(id) {
+	inv, ok := s.Context().Offboard(id)
+	if !ok {
 		util.WriteProblem(c, util.Problem(http.StatusNotFound, "", "unknown API invoker"))
 		return
 	}
@@ -143,4 +148,7 @@ func (s *Server) HTTPOffboard(c *gin.Context) {
 	c.Header("Connection", "close")
 	c.Status(http.StatusNoContent)
 	logger.CapifLog.Infof("API invoker %s offboarded", id)
+	s.Context().EndSubscriptionsOf(ccf_context.SubscriberInvoker, id, "the API invoker offboarded")
+	s.Context().EndNotices(id)
+	s.Context().InvokerEvent(models.CapifEvent_API_INVOKER_OFFBOARDED, inv)
 }

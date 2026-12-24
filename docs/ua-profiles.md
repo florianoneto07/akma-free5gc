@@ -4,7 +4,7 @@ The test AF and the Ua\* client implement the TLS profiles of TS 24.109 Annex K,
 
 | Profile | Specification | How the UE authenticates | Ua\* identifier (TS 33.220 H.3) |
 |---|---|---|---|
-| `digest-tls` | TS 24.109 K.2; TS 33.222 cl. 5.3 | HTTP Digest keyed with K_AF inside TLS 1.3 or 1.2; the AF authenticates with its certificate | `01 00 01 yy zz`, `yy zz` the cipher suite of the connection |
+| `digest-tls` | TS 24.109 K.2; TS 33.222 cl. 5.3 | HTTP Digest keyed with K_AF inside TLS 1.3 or 1.2; the AF authenticates with its certificate, whose revocation the UE checks | `01 00 01 yy zz`, `yy zz` the cipher suite of the connection |
 | `psk-tls13` | TS 24.109 K.3.3; TS 33.222 cl. 5.4.0.2 | TLS 1.3 with K_AF as external pre-shared key | `01 00 00 00 07` |
 | `psk-tls12` | TS 24.109 K.3.2; TS 33.222 cl. 5.4.0.1 | TLS 1.2 `ECDHE_PSK` with K_AF | `01 00 01 D0 01` |
 | `psk-dtls13` | TS 33.535 Annex C | DTLS 1.3 with K_AF as external pre-shared key; CoAP inside | `01 00 00 00 09` |
@@ -16,12 +16,19 @@ The AF_ID is the FQDN of the AF followed by the identifier, `<FQDN>.<10 hex digi
 
 ## 1. K.2: Digest inside TLS
 
-1. The UE opens TLS with the AF, checks that the certificate of the AF matches the FQDN of the AF (RFC 2818 cl. 3.1) and sends no certificate.
+1. The UE opens TLS with the AF, checks that the certificate of the AF matches the FQDN of the AF (RFC 2818 cl. 3.1) and is not revoked, and sends no certificate.
 2. The UE sends the request with the product token `3gpp-akma` in `User-Agent`. The AF answers `401` with a Digest challenge whose realm is `3GPP-bootstrapping-akma@<FQDN>`.
 3. The UE checks that the realm names the AF it opened TLS with. Only then does it ask the ME for K_AF, for the AF_ID with the cipher suite of the connection, and send the A-KID as `username` with base64(K_AF) as password.
 4. The AF asks the AAnF for K_AF with the same AF_ID, checks the Digest and proves K_AF back with `rspauth`.
 
 The Digest is the one of [ua-star.md](ua-star.md) (RFC 7616 with SHA-256). With the ECDSA certificate of the example, the AF_IDs are `0100011301`, `0100011302` and `0100011303` in TLS 1.3 and `010001C02B` and `010001C02C` in TLS 1.2.
+
+**Revocation** is optional in K.2, and with it come the certificate and CRL profiles of TS 33.310 cl. 6.1 and 6.1a (TS 33.222 cl. 5.3.1.0). `af/scripts/make-test-ca.sh` follows them: the certificate of the AF has a CRL distribution point, with an `ldap://` and an `http://` name for the same CRL, and the OCSP responder of its CA. The revocation service, `af/build/bin/crl`, serves both on the AF host ([install.md](install.md#64-revocation-on-k2)).
+
+- **The AF** staples the OCSP response of its certificate in TLS 1.3 and in TLS 1.2 (TS 33.210 cl. 6.2.2 and 6.2.3; TS 33.310 cl. 6.1b). It needs `ca`, the issuer, in the profile. Without `ca`, without a responder in the certificate or without a response, it serves without one, and logs a warning.
+- **The UE** checks the response before it sends the A-KID. `good` is accepted and `revoked` refused. With another status, an invalid response or none, it gets the CRL, by LDAPv3 and then by HTTP, from the source address of `-bind`: over the PDU session, like Ua\*. Without the CRL, it refuses the AF.
+- **A resumed session** carries no certificate and no response. The UE checks the response of the full handshake again; after its `nextUpdate`, it gets the CRL.
+- A certificate without a CRL distribution point is refused, even with a `good` response.
 
 ## 2. PSK profiles
 
@@ -86,6 +93,7 @@ configuration:
       listen: 192.168.16.129:8443
       certificate: ../build/cert/af1.akma.example.pem   # relative to this file
       key: ../build/cert/af1.akma.example.key
+      ca: ../build/cert/ca.pem                          # its issuer, for the OCSP response
     - type: psk-tls13
       listen: 192.168.16.129:8444
     - type: psk-tls12
@@ -108,7 +116,8 @@ The client picks the profile with `-profile`. Without a port in `-connect`, it u
 | Option | |
 |---|---|
 | `-profile` | `digest-tls`, `psk-tls13`, `psk-tls12`, `psk-dtls13`, `psk-dtls12`, `oscore` or `digest-http` (default) |
-| `-ca` | PEM certificate of the CA of the AF, required with `digest-tls` |
+| `-ca` | PEM certificate of the CA of the AF, required with `digest-tls`: the chain, the OCSP response and the CRL |
+| `-bind` | source address of the connections to the AF and to the CRL: the address of the PDU session |
 | `-tls12` | `digest-tls` in TLS 1.2 only |
 | `-reconnect` | a new TLS connection or DTLS association for each request, resuming the previous session; with `oscore`, a new `POST /akma` for each request |
 | `-rekey` | `oscore`: renew the context before each request (RFC 8613 Appendix B.2) |
@@ -132,7 +141,7 @@ af/scripts/make-test-ca.sh
 af/scripts/build-af.sh
 ```
 
-`build-wolfssl.sh` downloads wolfSSL 5.9.4, checks the SHA-256 of the archive, builds a static library in `af/build/wolfssl` and checks its options: TLS 1.2 and 1.3, DTLS 1.2 and 1.3 with a settable MTU, PSK, AES-GCM and AES-CCM, SNI, Extended Master Secret, session tickets; no finite field DH, no TLS below 1.2, no early data. `build-af.sh` builds static binaries with the build tag `wolfssl` when the library is there; `AF_WOLFSSL=no` builds without it, and the PSK profiles are then refused.
+`build-wolfssl.sh` downloads wolfSSL 5.9.4, checks the SHA-256 of the archive, builds a static library in `af/build/wolfssl` and checks its options: TLS 1.2 and 1.3, DTLS 1.2 and 1.3 with a settable MTU, PSK, AES-GCM and AES-CCM, SNI, Extended Master Secret, session tickets; no finite field DH, no TLS below 1.2, no early data. `build-af.sh` builds static binaries with the build tag `wolfssl` when the library is there; `AF_WOLFSSL=no` builds without it, and the PSK profiles are then refused. It also builds the revocation service of the CA of K.2, `af/build/bin/crl`, from `free5gc/crl`.
 
 wolfSSL is licensed under the GNU General Public License v3.0. `af/wolftls` and `af/scripts/build-wolfssl.sh` are under the same license, and so are the AF and client binaries built with the tag. The rest of `af/` is under the Apache License 2.0.
 
@@ -141,7 +150,7 @@ The OSCORE profile does not use wolfSSL. Go has no AES-CCM, so `af/oscore` imple
 ## 8. Limitations
 
 - `TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384`, recommended by TS 33.210 cl. 6.2.3, is not in wolfSSL and is not offered.
-- The certificate status request extension (OCSP stapling), recommended by TS 33.210 cl. 6.2, is not supported; the test CA has no OCSP responder.
+- The certificate of the AF has no TLS feature extension (RFC 7633), which TS 33.310 cl. 6.1.3a does not list: a missing response sends the UE to the CRL.
 - HTTP/1.1 only.
 - One profile per port: a port that negotiates K.2 or K.3 in the same `ClientHello` (TS 33.222 cl. 5.4.0.1 NOTE 3) is not supported.
 - The tickets of an AF are sealed with a key of the process: they do not survive a restart.

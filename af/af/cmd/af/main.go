@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,9 +27,11 @@ import (
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/nef"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/nrf"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/profile"
+	"github.com/florianoneto07/akma-free5gc/af/af/internal/selection"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/server"
 	"github.com/florianoneto07/akma-free5gc/af/akmaoscore"
 	"github.com/florianoneto07/akma-free5gc/af/akmatls"
+	"github.com/florianoneto07/akma-free5gc/shared/akma/akid"
 	"github.com/free5gc/openapi/sbitls"
 	logger_util "github.com/free5gc/util/logger"
 )
@@ -85,19 +88,41 @@ func run(cfgPath, logPath string) error {
 
 	var keys server.KeyProvider
 	switch {
-	case s.Capif != nil:
-		// The AF as API invoker of CAPIF (TS 29.522 cl. 7.2).
-		inv, err := capif.Start(ctx, *s.Capif, "AKMA AF "+s.FQDN)
-		if err != nil {
-			return fmt.Errorf("CAPIF: %w", err)
+	case len(s.Capif) > 0:
+		// The AF as API invoker of CAPIF (TS 29.522 cl. 7.2), at the CAPIF
+		// core function of the home network of each A-KID (TS 33.535 cl. 6.3
+		// step 1).
+		sel := selection.NewByDomain(akid.DefaultOptions())
+		for _, c := range s.Capif {
+			inv, err := capif.Start(ctx, c, "AKMA AF "+s.FQDN)
+			if err != nil {
+				return fmt.Errorf("CAPIF for %s: %w", c.Domain, err)
+			}
+			defer inv.Close(context.Background())
+			logger.MainLog.Infof("AF outside the operator network: K_AF for the A-KIDs of %s through the NEF at %s, "+
+				"discovered at the CCF %s as API invoker %s", c.Domain, inv.APIRoot(), c.CcfURI, inv.ID())
+			sel.Add(c.Domain, nef.New(inv.APIRoot(), s.Anonymous, inv))
 		}
-		defer inv.Close(context.Background())
-		logger.MainLog.Infof("AF outside the operator network: K_AF through the NEF at %s, "+
-			"discovered at the CCF %s as API invoker %s", inv.APIRoot(), s.Capif.CcfURI, inv.ID())
-		keys = nef.New(inv.APIRoot(), s.Anonymous, inv)
+		keys = sel
 	case s.NefURI == "":
-		logger.MainLog.Infof("AF inside the operator network: K_AF from the AAnF at %s", s.AanfURI)
-		keys = aanf.New(s.AanfURI, s.Anonymous)
+		// The AAnF of the Routing Indicator of each A-KID (TS 33.535
+		// cl. 6.7).
+		sel := selection.NewByRoutingIndicator(akid.DefaultOptions())
+		for _, a := range s.Aanfs {
+			rids := make([]akid.RID, len(a.RoutingIndicators))
+			for i, r := range a.RoutingIndicators {
+				rids[i] = akid.RID(r)
+			}
+			gpsi := ""
+			if s.GpsiSupport {
+				gpsi = ", with AKMA_GPSI_Support"
+			}
+			logger.MainLog.Infof("AF inside the operator network: K_AF from the AAnF at %s for the Routing Indicators %s%s",
+				a.URI, strings.Join(a.RoutingIndicators, ", "), gpsi)
+			sel.Add(a.URI, aanf.New(a.URI, s.Anonymous, s.NfInstanceID, a.NfInstanceID).WithGpsiSupport(s.GpsiSupport),
+				rids)
+		}
+		keys = sel
 	default:
 		host, _, _ := net.SplitHostPort(s.Profiles[0].Listen)
 		reg, err := nrf.Register(ctx, s.NrfURI, s.NfInstanceID, host)

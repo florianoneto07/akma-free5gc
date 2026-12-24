@@ -12,23 +12,23 @@ What to do **after installing free5GC** with the official guide to use AKMA (3GP
 | 6 | Run the test AF |
 | 7 | Prepare the UE for Ua\* |
 | 8 | End-to-end run |
-| 9 | AF outside the operator network, anonymous access, context removal |
+| 9 | AF outside the operator network, anonymous access, context removal, GPSI |
 | 10 | UERANSIM on another host |
 | 11 | Refresh K_AKMA: the AAnF asks for a new authentication |
-| 12 | CAPIF: the external AF gets its token from the CCF |
-| 13 | Mutual TLS on the SBI |
-| 14 | Upgrading from V2 |
+| 12 | CAPIF: the external AF gets its token from the CCF; revocation and invocation logs |
+| 13 | Mutual TLS on the SBI, and the revocation service |
+| 14 | Upgrading from V3 |
 | 15 | Undo |
 
 **Order of a new installation.** The configurations of this repository run the SBI over mutual TLS, by name. On a new installation, do:
 
 1. parts 1 and 2;
-2. sections 13.1 to 13.5: the names, the certificates, the patches of every NF, the CRL service and the certificates of the AF host;
+2. sections 13.1 to 13.5: the names, the certificates, the patches of every NF, the revocation service and the certificates of the AF host;
 3. parts 3 to 7;
 4. sections 9.1, 11.1 and 12.1 to 12.3;
 5. part 8, the end-to-end run, which needs everything above.
 
-The commands of parts 3, 4, 5, 9 and 11 that apply patches find them already applied after section 13.3: the script says `patches already applied` and rebuilds. Every URI in the commands is a name of section 13.6. On a host that runs V2, follow part 14 instead.
+The commands of parts 3, 4, 5, 9 and 11 that apply patches find them already applied after section 13.3: the script says `patches already applied` and rebuilds. Every URI in the commands is a name of section 13.6. On hosts that run V3, follow part 14 instead.
 
 ---
 
@@ -40,7 +40,9 @@ The commands of parts 3, 4, 5, 9 and 11 that apply patches find them already app
 | MongoDB | the one of the guide, with `mongosh` (parts 3 and 4) |
 | Go | 1.26.2, the version of free5GC v4.2.3 |
 | OpenSSL | the command line tool, 1.1.1 or newer, on the free5GC host (certificates of part 13) and on the AF host |
-| Python | 3.10 or newer on the AF host (oracle and negative tests) |
+| Python | 3.10 or newer on the AF host (oracle and negative tests); 3.6 or newer on the free5GC host (part 8) |
+| OpenLDAP clients | the package `ldap-utils`, on the AF host (section 13.7 and part 8) |
+| tcpdump, curl | on the free5GC host (section 12.5 and part 8) |
 | UERANSIM | v3.2.6, commit `85a0fbf` of the free5GC guide |
 | Clocks | both hosts synchronized with NTP: access tokens and certificates are checked without tolerance |
 
@@ -96,21 +98,22 @@ The NFs, the AAnF and the AF reach each other by name (section 13.1), and the na
 
 | Where | Fields |
 |---|---|
-| `free5gc/config/sba-entities.conf` (section 13.1), before the certificates | `crl`; the address of `nef` and of `aanf`, which the AF host reaches |
+| `free5gc/config/sba-entities.conf` (section 13.1), before the certificates | both names of `crl`, and `ocsp`; the address of `nef` and of `aanf`, which the AF host reaches; the one of `capif-mgmt`, the AF host |
 | `free5gc/config/crlcfg.yaml` (section 13.4) | `bindingIPv4` |
 | `make-capif-certs.sh` (section 13.2) | its second argument, the address of the CCF for the AF host |
-| `free5gc/config/ccfcfg.yaml` (section 12.1) | `capif1e.bindingIPv4`, `ca.crlUri` |
+| `free5gc/config/ccfcfg.yaml` (section 12.1) | `capif1e.bindingIPv4`, `capif5.bindingIPv4`, `ca.crlLdapUri`, `ca.crlUri`, `ca.ocspUri` |
 | `free5gc/config/aanfcfg.yaml` (section 3.2) | `sbi.registerIPv4`, `sbi.bindingIPv4` |
 | `~/free5gc/config/nefcfg.yaml`, after the configuration patch (section 9.1) | `sbi.registerIPv4`, `sbi.bindingIPv4` |
 | `~/free5gc/config/ausfcfg.yaml`, only for a fixed AAnF (section 4.2) | `akma.aanfUri`, which the configuration patch leaves commented out |
+| `af/config/crlcfg.yaml` (section 6.2), before the certificate of the AF | `bindingIPv4` |
 | `af/config/afcfg.yaml` (section 6.2) | `listen` of each profile |
-| `af/config/afcfg-capif.yaml` (section 12.3) | `listen` of each profile, `capif.ccfUri`, `capif.notificationDestination` |
+| `af/config/afcfg-capif.yaml` (section 12.3) | `listen` of each profile; `ccfUri`, `notificationDestination` and `notificationListen` of `capif` |
 | `uaclient` | `-connect`, default `192.168.16.129` with the port of the profile |
 | `e2e.sh` | its argument, `user@host` of the free5GC host |
 
 If you edit `nefcfg.yaml` after the configuration patch, `patch-nf.sh config revert` no longer reverses that patch. Revert by hand, or put your addresses in `free5gc/patches/config/0002-nef-akma.patch` before you apply it.
 
-**The PLMN.** The names and the certificates carry the home network domain of MCC 208 and MNC 93, `5gc.mnc093.mcc208.3gppnetwork.org` (TS 23.003 cl. 28.2), the PLMN of the free5GC guide. Another PLMN changes `domain` and every name in `sba-entities.conf`, and the names in every configuration.
+**The PLMN.** The names and the certificates carry the home network domain of MCC 208 and MNC 93, `5gc.mnc093.mcc208.3gppnetwork.org` (TS 23.003 cl. 28.2), the PLMN of the free5GC guide. Another PLMN changes `domain`, the `O=` of the first name of `crl` and every name in `sba-entities.conf`, the names in every configuration, and `domain` of `capif` in `afcfg-capif.yaml`.
 
 ---
 
@@ -165,13 +168,13 @@ In this part the AAnF does not get keys from the AUSF yet; that is part 4. It is
 
 ### 3.1 Prepare `openapi` and build
 
-`free5gc/openapi` v1.2.4 has no data types for the Naanf_AKMA service. The patches of `free5gc/patches/openapi/` add them to a local copy of the module, without touching the Go module cache, together with the CAPIF clients, the TLS of the SBI and the checks of the access tokens. The script below prepares that copy when needed and builds the AAnF and `seed` as static binaries in `free5gc/build/bin/`:
+`free5gc/openapi` v1.2.4 has no data types for the Naanf_AKMA service. The patches of `free5gc/patches/openapi/` add them to a local copy of the module, without touching the Go module cache, together with the CAPIF clients, the TLS of the SBI, with OCSP and the CRLs, and the checks of the access tokens. The script below prepares that copy when it is missing or older than the patches, and builds the AAnF and `seed` as static binaries in `free5gc/build/bin/`:
 
 ```bash
 free5gc/scripts/build-aanf.sh
 ```
 
-Build also the CRL service of section 13.4, which `deploy.sh` installs with the AAnF:
+Build also the revocation service of section 13.4, which `deploy.sh` installs with the AAnF:
 
 ```bash
 free5gc/scripts/build-crl.sh
@@ -194,7 +197,7 @@ cd free5gc/aanf && go test ./...
 - `plmnSupportList`: the PLMN of your network.
 - `routingIndicators`: the RIDs of the subscribers, **quoted** (`"0000"`). With an empty list, the AAnF serves any RID.
 - `heartBeatTimer`: the interval of the heart-beat that the AAnF proposes to the NRF, in seconds; the value of the NRF prevails (TS 29.510 cl. 5.2.2.3.2).
-- `akma.authorizedAfs`: each AF that may ask for K_AF, with its AF_ID (`<FQDN>.<Ua* identifier in 10 hex digits>`) and the NF instance IDs of the client certificates of that AF.
+- `akma.authorizedAfs`: each AF that may ask for K_AF, with its AF_ID (`<FQDN>.<Ua* identifier in 10 hex digits>`) and the NF instance IDs of the client certificates of that AF. With `ueId: gpsi`, the AF gets a GPSI of the UE in place of the SUPI (section 9.5).
 - `akma.authorizedNefs`: the NF instance ID of the NEF and the external AF_IDs accepted from it (part 9).
 
 ### 3.3 Fix the NRF
@@ -221,13 +224,13 @@ The script:
 
 ### 3.4 Install and start
 
-Copy `free5gc/build/bin/aanf` to `~/free5gc/bin/aanf` and the configuration to `~/free5gc/config/aanfcfg.yaml`. From the AF host, `deploy.sh` does it over SSH, with the CRL service and `seed`, and leaves an installed configuration alone:
+Copy `free5gc/build/bin/aanf` to `~/free5gc/bin/aanf` and the configuration to `~/free5gc/config/aanfcfg.yaml`. From the AF host, `deploy.sh` does it over SSH, with the revocation service and `seed`, and leaves an installed configuration alone:
 
 ```bash
 free5gc/scripts/deploy.sh user@192.168.16.130
 ```
 
-`FREE5GC_HOST=user@192.168.16.130` works in place of the argument. If the deploy installed the configuration of the repository without the changes of section 3.2, make them now on the free5GC host. With free5GC running (at least the CRL service and the NRF), start the AAnF on the free5GC host:
+`FREE5GC_HOST=user@192.168.16.130` works in place of the argument. If the deploy installed the configuration of the repository without the changes of section 3.2, make them now on the free5GC host. With free5GC running (at least the revocation service and the NRF), start the AAnF on the free5GC host:
 
 ```bash
 ~/akma-free5gc/free5gc/scripts/run-aanf.sh start
@@ -282,7 +285,7 @@ Answers that point to a configuration problem:
 | `401` on `register` | no `--nrf`; the `nrfCertPem` of the AAnF is not the `nrf-token.pem` of section 13.2; or the clocks of the hosts differ |
 | `403` without cause on `retrieve` | the AF_ID is not in `authorizedAfs`, or the client certificate is not one of the NF instances listed for that AF_ID |
 | `403 (K_AKMA_NOT_PRESENT)` | the A-KID was not registered, was replaced by a newer registration of the same SUPI, or the AAnF restarted (contexts live in memory) |
-| TLS error | the name is not in `/etc/hosts` (section 13.1); the certificate is missing (sections 13.2 and 13.5); or the CRL service is down or its CRL expired (section 13.4) |
+| TLS error | the name is not in `/etc/hosts` (section 13.1); the certificate is missing (sections 13.2 and 13.5); or the revocation service is down or its CRL expired (section 13.4) |
 | `connection refused` | `--aanf` missing, or the AAnF is down |
 
 Last, remove the context, on the free5GC host:
@@ -410,7 +413,7 @@ The AAnF shows on the same screen, with a start line that tells what it serves:
 
 ### 5.2 UERANSIM
 
-On the UERANSIM host, apply the UE patches. The script keeps `build/nr-ue.orig` and rebuilds `nr-ue` and the self-test `nr-akma-selftest`; the first time takes a few minutes.
+On the UERANSIM host, apply the UE patches. The script downloads utf8proc 2.12.0 (MIT license), checks its SHA-256 and puts it in `src/utf8proc`: the ME applies NFKC to the FQDN of the AF with it (TS 33.220 Annex B.2.1.2). Without access to the Internet, give a copy of its release archive in `UTF8PROC_TGZ`. It keeps `build/nr-ue.orig` and rebuilds `nr-ue` and the self-test `nr-akma-selftest`; the first time takes a few minutes.
 
 ```bash
 ~/akma-free5gc/af/scripts/patch-ueransim.sh apply
@@ -441,7 +444,7 @@ The patches change three things in `config/free5gc-ue.yaml`:
   akmaCliKaf: false
   ```
 
-If the user that runs the Ua\* client is not uid 1000 (`id -u`), change `uid`. If you use another configuration file, do the same there. `executable`, optional, also ties the application to the absolute path of its executable. An AF_ID given to two applications makes `nr-ue` refuse the configuration.
+If the user that runs the Ua\* client is not uid 1000 (`id -u`), change `uid`. If you use another configuration file, do the same there. `executable`, optional, also ties the application to the absolute path of its executable. The ME compares the AF_IDs in NFKC, and an AF_ID given to two applications makes `nr-ue` refuse the configuration.
 
 10.100.0.1 is the host side of a `veth` pair that links the host to the network namespace of the UE. With UERANSIM and free5GC on the same host, the UE needs that namespace for the PDU session to work: in the host namespace, the address of the PDU session would be local to the host, and the kernel would drop the packets that the UPF delivers. Make the gNB listen there, and create the namespace once per boot:
 
@@ -512,7 +515,7 @@ The test AF serves the Ua\* profiles of TS 24.109 Annex K, each on its own port:
 
 ### 6.1 Authorize the AF at the AAnF
 
-The AAnF only hands K_AF to an authorized AF_ID, and only to the AF of the client certificate that the policy names. Each profile, and in K.2 each cipher suite, has its own AF_ID (TS 33.220 H.3). The `aanfcfg.yaml` of part 3 already has the ten AF_IDs of `af1.akma.example`, each with the NF instance ID of the certificate `af1` of section 13.2:
+The AAnF only hands K_AF to an authorized AF_ID, and only to the AF of the client certificate that the policy names. Each profile, and in K.2 each cipher suite, has its own AF_ID (TS 33.220 H.3). The `aanfcfg.yaml` of part 3 already has the ten AF_IDs of `af1.akma.example`, each with the NF instance ID of the certificate `af1` of section 13.2, and a test entry for the GPSI (section 9.5):
 
 ```yaml
 configuration:
@@ -536,13 +539,13 @@ On the AF host, with Go 1.26.2, `gcc`, `make` and `unzip`. First wolfSSL, for th
 af/scripts/build-wolfssl.sh
 ```
 
-Then a test CA and the certificate of the AF for K.2, in `af/build/cert`:
+Then a test CA, the certificate of the AF for K.2 and the OCSP responder of the CA, in `af/build/cert`, and its CRL, in `af/build/crl`. The certificate carries the addresses of the revocation service of the CA, from `af/config/crlcfg.yaml`. If the AF host has another address, change `bindingIPv4` there first:
 
 ```bash
 af/scripts/make-test-ca.sh
 ```
 
-And the AF and the client:
+And the AF, the client and that revocation service:
 
 ```bash
 af/scripts/build-af.sh
@@ -553,23 +556,34 @@ Linked with wolfSSL, the binaries are licensed under the GPL v3, like wolfSSL. W
 The configuration is `af/config/afcfg.yaml`. The fields that matter:
 
 - `fqdn`: the name by which the UE calls the AF. It goes into K_AF, and the AF only accepts that name in the `Host` header and in the TLS `server_name`.
-- `profiles`: one server per profile, with `type` and `listen`; `digest-tls` also has `certificate` and `key`, relative to the file.
-- `aanfUri`: the URI of the AAnF, `https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010`.
+- `profiles`: one server per profile, with `type` and `listen`; `digest-tls` also has `certificate`, `key` and `ca`, relative to the file. With `ca`, the AF staples the OCSP response of its certificate.
+- `aanfList`: one entry per AAnF, with its `uri`, `https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010`, and the `routingIndicators` it serves, the ones of `aanfcfg.yaml`, quoted. The AF picks the AAnF by the Routing Indicator of the A-KID, and refuses an A-KID that no AAnF of the list serves.
 - `sbiTls`: the client certificate of the AF and the CA of the operator, copied in section 13.5. The AAnF knows the AF by this certificate.
 - `kafExpiry`: what to do when K_AF expires, `refetch` or `reject`. In the PSK profiles the AF also ends the TLS session when K_AF expires.
+
+Start the revocation service of the CA of K.2, which runs until Ctrl-C. It serves the CRL and the OCSP responses on port 8030, and the CRL also by LDAPv3 on port 8389. The UE reaches both over the PDU session: with a firewall on the AF host, open them to the free5GC host.
+
+```bash
+cd af && build/bin/crl -c config/crlcfg.yaml
+```
+
+In another terminal, start the AF:
 
 ```bash
 af/build/bin/af -c af/config/afcfg.yaml
 ```
 
-The start lines show each profile:
+The start lines show the OCSP response that the AF staples and each profile:
 
 ```
 [INFO][AF][Main] Built with wolfSSL: PSK profiles available
+[INFO][AF][UA] OCSP response for af1.akma.example (serial 43ca…): good, next update 2026-12-23T22:42:48Z
 [INFO][AF][Main] Ua* server digest-tls listening on 192.168.16.129:8443 for https://af1.akma.example/ua/v1/session, AF_ID af1.akma.example.010001<cipher suite> (TS 24.109 K.2)
 [INFO][AF][Main] Ua* server psk-tls13 listening on 192.168.16.129:8444 for https://af1.akma.example/ua/v1/session, AF_ID af1.akma.example.0100000007 (TS 24.109 K.3.3)
 [INFO][AF][Main] Ua* server psk-tls12 listening on 192.168.16.129:8445 for https://af1.akma.example/ua/v1/session, AF_ID af1.akma.example.010001<cipher suite> (TS 24.109 K.3.2)
 ```
+
+While free5GC is stopped, the AF warns every minute that it cannot reach the revocation service of the operator, on the free5GC host. It serves the Ua\* anyway.
 
 ### 6.3 Test without a UE
 
@@ -612,10 +626,34 @@ Turn `digest-http` off again after the test.
 
 **Before part 7.** The `testbed-ue` vector has the SUPI of the UERANSIM UE (`imsi-208930000000001`). If the UE has already registered, the `seed register` of this test replaced its context at the AAnF. Run a new authentication of the UE (section 7.4) before section 7.3. Otherwise the AF refuses the UE, because the AAnF no longer has the A-KID the UE presents.
 
-### 6.4 Limitations
+### 6.4 Revocation on K.2
+
+The AF staples the OCSP response of its certificate, and the client of the UE checks it. Without a response, the client gets the CRL over the PDU session, by LDAPv3 or HTTP. Without either, it refuses the AF (TS 33.222 cl. 5.3.1.0; [ua-profiles.md](ua-profiles.md)). To see the response, on the AF host, with the service and the AF of section 6.2 up:
+
+```bash
+openssl s_client -connect 192.168.16.129:8443 -servername af1.akma.example -status -CAfile af/build/cert/ca.pem </dev/null | grep -E 'OCSP Response Status|Cert Status'
+```
+
+It shows `OCSP Response Status: successful (0x0)` and `Cert Status: good`.
+
+To see a refusal, revoke the certificate and restart the AF, which otherwise keeps its response for up to half an hour:
+
+```bash
+af/scripts/make-test-ca.sh revoke af1.akma.example
+```
+
+The AF logs `OCSP response for af1.akma.example (serial <n>): revoked`, and the client of section 7.3 ends the connection before it sends the A-KID, with `certificate <n> revoked by OCSP response`. To go back, run `af/scripts/make-test-ca.sh`, which makes a new certificate, and restart the AF.
+
+**The CRL is valid for one week.** After that the service gives no OCSP response, and the UE refuses K.2. Sign it again before; the service reads the new one by itself, and `e2e.sh` signs it at each run:
+
+```bash
+af/scripts/make-test-ca.sh crl
+```
+
+### 6.5 Limitations
 
 - **`digest-http`.** Without TLS, the A-KID and the content travel in clear, and the AF is only authenticated by `rspauth` ([ua-star.md](ua-star.md)). Test only.
-- **Certificate.** The certificate of K.2 comes from a test CA, without revocation or OCSP.
+- **Certificate.** The certificate of K.2 comes from a test CA, whose key has no password.
 
 ---
 
@@ -645,7 +683,7 @@ The self-test compares the derivations of the UE with the test vectors of part 2
 ~/UERANSIM/build/nr-akma-selftest ~/akma-free5gc/shared/akma/testdata/vectors.json
 ```
 
-Expected: `5 passed, 3 refused (FQDN not ASCII), 0 failed`. The three refused vectors have a non-ASCII FQDN, for which the UE derives no K_AF, because it does not apply NFKC.
+Expected: `8 vectors passed, 0 failed; 15 FQDN checks passed, 0 failed`. Three of the vectors have the same FQDN in three non-ASCII forms, which NFKC makes equal; the FQDN checks are the names that the ME takes or refuses after NFKC.
 
 ### 7.3 Authenticate at the AF from the UE
 
@@ -697,7 +735,7 @@ sudo ~/akma-free5gc/af/scripts/ue-netns.sh ua -profile oscore -n 2
 sudo ~/akma-free5gc/af/scripts/ue-netns.sh ua -profile oscore -rekey -n 2
 ```
 
-In TLS 1.2, the ME derives K_AF after the AF has picked the cipher suite (`AF_ID af1.akma.example.010001D001`), and with `-reconnect` the second connection resumes the session (`resumed true`). In DTLS 1.3 the AF_ID is `af1.akma.example.0100000009`; the AF answers the first ClientHello with a cookie and asks the AAnF for K_AF only once the UE sends it back. In K.2, the client checks the certificate of the AF against `af1.akma.example` and the CA, and runs the Digest inside TLS; the AF_ID carries the cipher suite of the connection, such as `af1.akma.example.0100011301`.
+In TLS 1.2, the ME derives K_AF after the AF has picked the cipher suite (`AF_ID af1.akma.example.010001D001`), and with `-reconnect` the second connection resumes the session (`resumed true`). In DTLS 1.3 the AF_ID is `af1.akma.example.0100000009`; the AF answers the first ClientHello with a cookie and asks the AAnF for K_AF only once the UE sends it back. In K.2, the client checks the certificate of the AF against `af1.akma.example`, the CA and its revocation (`OCSP response of the AF: good, next update …`), and runs the Digest inside TLS; the AF_ID carries the cipher suite of the connection, such as `af1.akma.example.0100011301`.
 
 The same A-KID shows on the screens of the UE, of free5GC (AUSF and AAnF) and of the AF. The UE screen also shows `K_AF for AF_ID[af1.akma.example.0100000007] given to application [uaclient] (uid 1000), …`.
 
@@ -748,14 +786,15 @@ af/scripts/build-af.sh
 free5gc/scripts/build-aanf.sh
 ```
 
-The AF host needs SSH with a key to the free5GC host (section 1.1), `openssl`, the names of section 13.1, and the `af/config/afcfg.yaml` of section 6.2. On the free5GC host, the script expects what the previous parts left:
+The AF host needs SSH with a key to the free5GC host (section 1.1), `openssl`, `ldap-utils`, the names of section 13.1, and the `af/config/afcfg.yaml` of section 6.2. On the free5GC host, the script expects what the previous parts left:
 
 - the repository at `~/akma-free5gc`;
-- the patches applied, the AAnF and the CRL service deployed, and `seed` in `~/akma-tools/`;
-- the names, the certificates and the CRL service of part 13;
+- the patches applied, the AAnF and the revocation service deployed, and `seed` in `~/akma-tools/`;
+- the names, the certificates and the revocation service of part 13;
 - the CCF of part 12: `bin/ccf`, `config/ccfcfg.yaml` and the keys of `make-capif-certs.sh` in `cert/`;
 - UERANSIM with the patches and `linkIp: 10.100.0.1`;
-- `uaclient` built with wolfSSL in `~/akma-free5gc/af/build/bin/` (section 7.3).
+- `uaclient` built with wolfSSL in `~/akma-free5gc/af/build/bin/` (section 7.3);
+- `tcpdump`, which shows the path of the CRL that the UE gets, and `curl`.
 
 The script runs its own AF with the profiles of `afcfg.yaml` plus `digest-http` on port 8080, copies the test CA to the free5GC host, and copies the certificates of section 13.5 from the free5GC host to `af/build/sba/`. It issues the onboarding credential of part 12 itself.
 
@@ -763,7 +802,11 @@ The script also checks the NEF path of part 9, so do section 9.1 first: the patc
 
 It checks the refresh of K_AKMA of part 11 too, so do section 11.1 first: the patched AMF. Without it, the R6r checks fail. Leave the line `kakmaRefresh: 0` of the repository in the installed `aanfcfg.yaml`: the script turns the policy on only for step R6r, in a copy of the configuration with `20s`.
 
-free5GC must be stopped: the script starts it. Stop your own AFs too: the script starts its own AFs on TCP ports 8080 to 8086, 8443 to 8448 and 8456 and UDP ports 5683 to 5685, 5687 and 5688 of the address of the first `listen`.
+free5GC must be stopped: the script starts it. Stop your own AFs and the revocation service of section 6.2 too: the script starts its own, on these ports of the AF host. With a firewall there, open them to the free5GC host:
+
+- TCP 8080 to 8088, 8443 to 8448, 8456 and 8457, and UDP 5683 to 5685, 5687 and 5688, for the Ua\*;
+- TCP 8030 and 8389, for the revocation of the certificate of K.2;
+- TCP 8091 to 8094, 8096, 8097 and 8466, for the notifications of the CCF.
 
 ### 8.2 Run
 
@@ -773,16 +816,18 @@ On the AF host, with the user and address of the free5GC host:
 af/scripts/e2e.sh user@192.168.16.130
 ```
 
-`FREE5GC_HOST=user@192.168.16.130` works in place of the argument. The URI of the AAnF comes from `aanfUri` in `af/config/afcfg.yaml`. Before it starts, the script checks that it is the `sbi.fqdn` of the `aanfcfg.yaml` installed on the free5GC host.
+`FREE5GC_HOST=user@192.168.16.130` works in place of the argument. The URI of the AAnF comes from the first `uri` of `aanfList` in `af/config/afcfg.yaml`. Before it starts, the script checks that it is the `sbi.fqdn` of the `aanfcfg.yaml` installed on the free5GC host.
 
 The script asks once for the `sudo` password of the free5GC host and takes about five minutes. It:
 
 - applies the N6 NAT and creates the namespace of the UE;
-- signs the CRL again and starts free5GC with the CRL service, the AAnF and the CCF, the gNB and the UE;
+- signs the CRLs again and starts free5GC with the revocation service, the AAnF and the CCF, the gNB and the UE;
 - checks the mutual TLS of every port of the SBI, the identity in the tokens and in the policies, and the profiles of the certificates;
+- checks the OCSP responders, the OCSP stapling of every server and the CRLs by LDAPv3 and HTTP, with revoked certificates and with each of them out of service;
 - authenticates the UE at the AF over every profile: K.2 in TLS 1.3 and 1.2, PSK in TLS 1.3 and 1.2, PSK in DTLS 1.3 and 1.2 with CoAP, and OSCORE, with session resumption and context renewal;
 - checks PSK TLS 1.3 with `openssl s_client` as the UE, and the expiry of K_AF in a TLS session; with an OpenSSL 4.1 in `OPENSSL_DTLS13`, it also checks PSK DTLS 1.3, and with libcoap in `LIBCOAP_CLIENT`, OSCORE ([testing.md](testing.md) section 5.1);
-- runs AFs outside the operator network as API invokers of the CCF, through the NEF;
+- runs AFs outside the operator network as API invokers of the CCF, through the NEF, with the events, the revocation, the invocation logs and the auditing of CAPIF;
+- gives the GPSI of a test subscriber to an AF through the NEF and to an AF inside the operator network;
 - forces new primary authentications: with the AAnF down, without the AKMA subscription and with it restored;
 - refreshes K_AKMA through the AAnF, with `kakmaRefresh: 20s`: the UDM notifies the AMF, which re-authenticates the registered UE (part 11);
 - runs the negative tests;
@@ -792,10 +837,10 @@ Each check prints `PASS` or `FAIL`, and the end shows the total:
 
 ```
 report: …/af/build/e2e/<date-time>/report.md
-333 passed, 0 failed, 0 skipped
+469 passed, 0 failed, 0 skipped
 ```
 
-Without `OPENSSL_DTLS13`, check D03 is reported as skipped; without `LIBCOAP_CLIENT`, checks O04 and O05. Without both: `330 passed, 0 failed, 3 skipped`.
+Without `OPENSSL_DTLS13`, check D03 is reported as skipped; without `LIBCOAP_CLIENT`, checks O04 and O05. Without both: `466 passed, 0 failed, 3 skipped`.
 
 ### 8.3 Read the report
 
@@ -807,13 +852,14 @@ Without `OPENSSL_DTLS13`, check D03 is reported as skipped; without `LIBCOAP_CLI
 
 ---
 
-## 9. AF outside the operator network, anonymous access, context removal
+## 9. AF outside the operator network, anonymous access, context removal, GPSI
 
 Up to here the AF sat inside the operator network and asked the AAnF directly. This part shows:
 
 - an AF outside the network asking the NEF for K_AF (TS 33.535 cl. 6.3);
 - anonymous access, where the AF gets K_AF without the SUPI (cl. 6.2.2);
-- the removal of the AKMA context (cl. 6.6).
+- the removal of the AKMA context (cl. 6.6);
+- an AF that gets a GPSI of the UE and never the SUPI (cl. 6.2.1 and 6.3).
 
 The API is described in [nef-akma-api.md](nef-akma-api.md).
 
@@ -825,18 +871,18 @@ The NEF of free5GC has no AKMA API. With free5GC stopped, on the free5GC host; a
 ~/akma-free5gc/free5gc/scripts/patch-nf.sh nef apply
 ```
 
-The patches add `POST /3gpp-akma/v1/retrieve` (TS 29.522 cl. 5.14) to the NEF, make it the API publishing and exposing function of CAPIF (part 12), and rebuild it; the original binary stays as `bin/nef.orig`.
+The patches add `POST /3gpp-akma/v1/retrieve` (TS 29.522 cl. 5.14) to the NEF, make it the API publishing and exposing function of CAPIF (part 12), have the UDM translate the SUPI into a GPSI (section 9.5), and rebuild it; the original binary stays as `bin/nef.orig`.
 
 The configuration of the NEF comes from the configuration patches of part 4. In `~/free5gc/config/nefcfg.yaml`, check:
 
 - `sbi.registerIPv4` and `sbi.bindingIPv4`: the address of the free5GC host, which the external AF can reach. The port stays 8000;
 - `3gpp-akma` in `serviceList`;
 - `akma.authorizedAfs`: each external AF_ID (cl. 6.3 step 2): the same ten AF_IDs of `af1.akma.example` as the AAnF. The certificate and the access token of the AF say who it is, and `sourceAddresses` is optional;
-- the `capif` section of part 12: the NEF reads the public key of the tokens of the CCF at start, and `allowNrfTokens: false` makes `3gpp-akma` accept only the tokens of the CCF.
+- the `capif` section of part 12: the NEF reads the certificate of the tokens of the CCF at start (`tokenCertificate`), and `allowNrfTokens: false` makes `3gpp-akma` accept only the tokens of the CCF.
 
-The patch also authorizes `af3.akma.example.FF00000001` and `af5.akma.example.FF00000001`, which the CCF or the AAnF do not accept. They are there for negative tests of part 8; remove them outside a test bed.
+The patch also authorizes `af3.akma.example.FF00000001` and `af5.akma.example.FF00000001`, which the CCF or the AAnF do not accept, and `af6.akma.example.FF00000001`, which gets a GPSI. They are there for the checks of part 8; remove them outside a test bed.
 
-The keys of the CCF come from section 13.2. Without the CCF up, the NEF tries to publish its API every 5 s, with a warning at the first failure.
+The keys and the certificates of the CCF come from section 13.2. Without the CCF up, the NEF tries to publish its API every 5 s, with a warning at the first failure.
 
 The AAnF has to accept requests that come through the NEF. In `~/free5gc/config/aanfcfg.yaml`, `akma.authorizedNefs` gives the NF instance ID of the NEF certificate and the external AF_IDs accepted from it ([aanf.md](aanf.md), section 5).
 
@@ -879,6 +925,36 @@ The consumer of context removal in the specification is the OAM (TS 29.535 cl. 4
 ```
 
 The answer is `removed`. From then on, the AF gets `403 AKMA_KEY_NOT_AVAILABLE` until a new primary authentication of the UE (section 7.4).
+
+### 9.5 A GPSI in place of the SUPI
+
+By the local policy of the operator, an AF gets a GPSI of the UE, an MSISDN or an External Identifier, and never the SUPI:
+
+- **outside the operator network**, with `gpsi: true` in its entry of `akma.authorizedAfs` in `nefcfg.yaml`. The NEF asks the UDM for the External Identifier of that AF (TS 33.535 cl. 6.3 step 5). Without one, the answer has no GPSI;
+- **inside**, with `ueId: gpsi` in its entry of `akma.authorizedAfs` in `aanfcfg.yaml`. The AAnF asks the UDM and answers with the GPSI in place of the SUPI (cl. 6.2.1 steps 3, 4 and 8). The AF has to support `AKMA_GPSI_Support` (TS 29.535 table 5.1.8-1), with `gpsiSupport: true` in its configuration. A request without the feature, or of a UE without a GPSI, gets `403`.
+
+The repository has one test AF_ID for each: `af6.akma.example.FF00000001` at the NEF and `af7.akma.example.FF00000001` at the AAnF.
+
+The GPSIs are identity data of the subscriber in the UDR (TS 29.505 table 5.4.2.7-1). The MSISDN is the one of the web console, which has no field for the others. On the free5GC host, give the subscriber an External Identifier, and one of its own to each AF:
+
+```bash
+~/akma-free5gc/free5gc/scripts/provision-gpsi.sh imsi-208930000000001 --extid extid-ue1@akma.example --af af6.akma.example.FF00000001=extid-af6-ue1@akma.example --af af7.akma.example.FF00000001=extid-af7-ue1@akma.example
+```
+
+Each run replaces these identifiers, and `--remove` takes them away. With the UE registered, `seed` plays the AF inside the operator network, on the AF host, with the A-KID that the UE shows on its screen:
+
+```bash
+free5gc/build/bin/seed retrieve --supp-feat 1 --cert af/build/sba/af1.pem --aanf https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010 --af-id af7.akma.example.FF00000001 --akid '<A-KID>'
+```
+
+The output has `gpsi: extid-af7-ue1@akma.example` and no `supi`. The screen of free5GC shows the translation at the UDM and the answer of the AAnF:
+
+```
+[INFO][UDM][SDM] Identifier translation of imsi-208930000000001: GPSI extid-af7-ue1@akma.example (af-id "af7.akma.example.FF00000001", requested GPSI type "")
+[INFO][AANF][AKMA] K_AF of imsi-208930000000001 provided to AF_ID af7.akma.example.FF00000001 for A-KID …, expires …, with the GPSI extid-af7-ue1@akma.example
+```
+
+An anonymous request (section 9.3) gets neither the SUPI nor the GPSI.
 
 ---
 
@@ -1008,7 +1084,7 @@ On the free5GC host, copy the configuration:
 cp ~/akma-free5gc/free5gc/config/ccfcfg.yaml ~/free5gc/config/
 ```
 
-The keys and the certificates come from `make-capif-certs.sh` (section 13.2), with the address that the AF reaches. With an address other than 192.168.16.130, change it also in `capif1e.bindingIPv4` and in `ca.crlUri` of `ccfcfg.yaml`. The internal server of the CCF, for the NEF, uses the certificate `ccf-internal` of `make-sba-certs.sh`. The profile `af1-external` lists the APIs and the AF_IDs that the AF may use.
+The keys and the certificates come from `make-capif-certs.sh` (section 13.2), with the address that the AF reaches. With an address other than 192.168.16.130, change it also in `capif1e.bindingIPv4`, in `capif5.bindingIPv4` and in the three URIs of `ca` of `ccfcfg.yaml`. The internal server of the CCF, for the NEF, and CAPIF-5, for the API management function, use the certificate `ccf-internal` of `make-sba-certs.sh`. The profile `af1-external` lists the APIs and the AF_IDs that the AF may use.
 
 ### 12.2 Start free5GC and issue the onboarding credential
 
@@ -1020,8 +1096,8 @@ cd ~/free5gc && ./run.sh -crl -aanf -ccf
 
 The screen must show:
 
-- from the CCF, `Start CAPIF-1e server (https, listen on 192.168.16.130:8020)`;
-- from the NEF, `3gpp-akma published at the CCF as <apiId>`.
+- from the CCF, `Start CAPIF-1e server (https, listen on 192.168.16.130:8020)` and `Start CAPIF-5 server (https, listen on 192.168.16.130:8021)`;
+- from the NEF, `3gpp-akma published at the CCF as <apiId>` and `Subscribed at the CCF to API_INVOKER_OFFBOARDED, API_INVOKER_AUTHORIZATION_REVOKED as <id>`.
 
 The AF needs the onboarding information (TS 33.122 cl. 6.1 step 1): the CA of the CCF and an onboarding credential. On the free5GC host, issue the credential of the profile `af1-external`:
 
@@ -1037,6 +1113,8 @@ mkdir -p af/build/capif && scp user@192.168.16.130:free5gc/cert/ccf-ca.pem user@
 
 ### 12.3 Run the AF as API invoker
 
+In `af/config/afcfg-capif.yaml`, `capif` is a list with one entry per home network: the AF takes the entry whose `domain` is the realm of the A-KID (TS 33.535 cl. 6.3 step 1), and refuses an A-KID of another realm. The CCF notifies the AF at `notificationDestination`, port 8090 of the AF host: with a firewall there, open it to the free5GC host.
+
 ```bash
 af/build/bin/af -c af/config/afcfg-capif.yaml
 ```
@@ -1048,6 +1126,7 @@ The AF onboards at the CCF, discovers the NEF, gets the `OAUTH` security method 
 [INFO][AF][CAPIF] 3gpp-akma discovered at https://nef.5gc.mnc093.mcc208.3gppnetwork.org:8000, AEF nef-aef
 [INFO][AF][CAPIF] Security method OAUTH at AEF nef-aef
 [INFO][AF][CAPIF] The NEF has the authentication data of API invoker 6cdc32e3-…
+[INFO][AF][CAPIF] CCF notifications served at 192.168.16.129:8090
 ```
 
 The AF keeps its state in `af/build/capif/af1-external.json`, with mode `0600`, and uses it at the next start. At the first K_AF request of a UE (part 7, section 9.2), the AF asks the CCF for the token, and the NEF accepts it:
@@ -1059,12 +1138,49 @@ The AF keeps its state in `af/build/capif/af1-external.json`, with mode `0600`, 
 
 `e2e.sh` (part 8) does all of this by itself: it issues the credential, runs the AF in CAPIF mode on port 8086, a second invoker in Python (`af/scripts/negative/capif_api.py`), and the Ua\* of the UE with that AF.
 
-### 12.4 Limitations
+When the AF leaves the CCF, with `offboardOnExit: true` and Ctrl-C, the CCF tells the NEF (TS 33.122 cl. 6.8). The NEF deletes the data of the invoker, refuses its tokens and closes its TLS connections:
 
-- Partial CAPIF: only the path of AKMA. No events, no logging or auditing, no CAPIF-2e security methods 1 and 2 ([capif.md](capif.md)).
-- Revocation of the certificates of the API invokers by CRL only, without OCSP.
-- The CCF keeps everything in memory. After a restart, the NEF publishes again, and the AF onboards again when the CCF no longer knows it.
-- A token already issued is valid until `exp` (10 minutes), even after the invoker offboards. Its certificate, though, is revoked at offboarding: the CCF refuses it at once, and the NEF within `invokerCrlMaxAge`, 5 s in the example.
+```
+[INFO][NEF][CAPIF] API invoker 6cdc32e3-… offboarded (CCF event): data deleted, 1 TLS connections closed
+```
+
+### 12.4 Revoke an API invoker
+
+The authorization of an API invoker can be revoked without offboarding it (TS 23.222 cl. 8.23), in two ways:
+
+- the NEF asks the CCF for it when the invoker goes over its usage limit, `capif.usageLimit` of `nefcfg.yaml`: 20 K_AF requests in one minute; `requests: 0` turns it off;
+- the operator asks the CCF, as the API management function, and the CCF asks the NEF.
+
+Either way, the NEF refuses the tokens of the invoker and closes its TLS connections, and the CCF notifies the invoker. To revoke the AF of section 12.3, on the free5GC host, with the identifier that it showed when it onboarded:
+
+```bash
+cd ~/free5gc && ./bin/ccf revoke -c config/ccfcfg.yaml --cert cert/sba/capif-mgmt.pem --key cert/sba/capif-mgmt.key --api 3gpp-akma --invoker '<API invoker ID>'
+```
+
+The command shows the answer of the NEF, `{"apiInvokerId":"842b9bf2-…","aefs":[{"aefId":"nef-aef","status":200}]}`. The screens show:
+
+```
+[INFO][NEF][CAPIF] Authorization of API invoker 842b9bf2-… revoked by the CCF for d74e103d-… (UNEXPECTED_REASON): 1 TLS connections closed
+[INFO][CCF][CAPIF] API invoker 842b9bf2-… notified of the revocation: 204
+[WARN][AF][CAPIF] Authorization of API invoker 842b9bf2-… revoked by the CCF for d74e103d-… (UNEXPECTED_REASON): access token discarded
+```
+
+From then on, the AF asks for no K_AF, and the UE gets `503 AANF_UNAVAILABLE`. To go back, stop the AF, delete its state, `af/build/capif/af1-external.json`, and start it again: it onboards as a new invoker. The credential of section 12.2 has to be still valid; issue another one if it expired.
+
+### 12.5 Invocation logs
+
+The NEF logs each K_AF request of an API invoker at the CCF (TS 23.222 cl. 8.19), with `capif.invocationLogs: true` in `nefcfg.yaml`: the AF_ID, the A-KID, the result, the time and the latency, and never the K_AF or the GPSI. The CCF keeps the entries in memory for 24 hours, 10,000 at most (`logs` of `ccfcfg.yaml`). The API management function reads them at CAPIF-5 (TS 29.222 cl. 5.9). On the free5GC host, the name of the CCF is 127.0.0.1 and CAPIF-5 listens on 192.168.16.130, hence `--resolve`:
+
+```bash
+cd ~/free5gc && curl -s --resolve ccf.5gc.mnc093.mcc208.3gppnetwork.org:8021:192.168.16.130 --cacert cert/sba/sba-ca.pem --cert cert/sba/capif-mgmt.pem --key cert/sba/capif-mgmt.key "https://ccf.5gc.mnc093.mcc208.3gppnetwork.org:8021/logs/v1/apiInvocationLogs?aef-id=nef-aef&supported-features=1"
+```
+
+The answer is an `InvocationLogs` with one `InvocationLog` per API invoker; without any entry, `404`. More filters in [capif.md](capif.md).
+
+### 12.6 Limitations
+
+- Partial CAPIF: only the path of AKMA, with one CCF, one API provider and one AEF, the NEF. No CAPIF-2e security methods 1 and 2 ([capif.md](capif.md)).
+- The CCF keeps everything in memory, the invocation logs too. After a restart, the NEF publishes and subscribes again, and the AF onboards again when the CCF no longer knows it.
 
 To undo: `./run.sh -crl -aanf`, without `-ccf`, leaves the CCF stopped. The external AF then stops working, since it needs the CCF for the token.
 
@@ -1072,7 +1188,7 @@ To undo: `./run.sh -crl -aanf`, without `-ccf`, leaves the CCF stopped. The exte
 
 ## 13. Mutual TLS on the SBI
 
-TS 33.501 cl. 13.1.0 asks for mutually authenticated TLS on the SBI, with the certificates of TS 33.310. This part sets up a CA of the operator, one certificate per NF with its name and NF instance ID, the names of the SBI in place of addresses, and a CRL. The NFs, the AAnF, the NEF, the CCF and the AF all talk over mutual TLS. Details in [sbi-tls.md](sbi-tls.md).
+TS 33.501 cl. 13.1.0 asks for mutually authenticated TLS on the SBI, with the certificates of TS 33.310. This part sets up a CA of the operator, one certificate per NF with its name and NF instance ID, the names of the SBI in place of addresses, and the revocation of the certificates, by OCSP and CRL. The NFs, the AAnF, the NEF, the CCF and the AF all talk over mutual TLS. Details in [sbi-tls.md](sbi-tls.md).
 
 On a new installation, do sections 13.1 to 13.5 right after part 2.
 
@@ -1084,13 +1200,17 @@ The names resolve through `/etc/hosts`. With the repository at `~/akma-free5gc`,
 awk '$1 == "nf" || $1 == "ccf" { print $5, $4 }' ~/akma-free5gc/free5gc/config/sba-entities.conf | sudo tee -a /etc/hosts
 ```
 
-On the AF host, only the two servers it reaches, the AAnF and the NEF:
+On the AF host, only the servers it reaches by name: the AAnF and the NEF, and the CCF at its address for CAPIF-5, which the checks of part 8 use:
 
 ```bash
 awk '$1 == "nf" && ($2 == "aanf" || $2 == "nef") { print $5, $4 }' free5gc/config/sba-entities.conf | sudo tee -a /etc/hosts
 ```
 
-With other addresses, change them in `sba-entities.conf` before you make the certificates, together with the one of `crl`.
+```bash
+echo '192.168.16.130 ccf.5gc.mnc093.mcc208.3gppnetwork.org' | sudo tee -a /etc/hosts
+```
+
+With other addresses, change them in `sba-entities.conf` before you make the certificates, together with the ones of `crl` and `ocsp`.
 
 ### 13.2 Certificates
 
@@ -1100,7 +1220,7 @@ On the free5GC host:
 ~/akma-free5gc/free5gc/scripts/make-sba-certs.sh ~/free5gc/cert/sba ~/akma-free5gc/free5gc/config/sba-entities.conf
 ```
 
-The script makes the CA of the operator, the certificates of the NFs, of the AF and of the test tools, and the CRL, in `cert/crl/sba-ca.crl`. **The CRL is valid for one week**; without a valid CRL, every TLS connection is refused. To sign it again, pass `crl` as third argument; `e2e.sh` does it at each run. To check each certificate against its profile, pass `check`:
+The script makes the CA of the operator and its OCSP responder, the certificates of the NFs, of the AF and of the test tools, and the CRL, in `cert/crl/sba-ca.crl`. **The CRL is valid for one week**; without a valid CRL there is no OCSP response either, and every TLS connection is refused. To sign it again, pass `crl` as third argument; `e2e.sh` does it at each run. To check each certificate against its profile, pass `check`:
 
 ```bash
 ~/akma-free5gc/free5gc/scripts/make-sba-certs.sh ~/free5gc/cert/sba ~/akma-free5gc/free5gc/config/sba-entities.conf check
@@ -1108,7 +1228,7 @@ The script makes the CA of the operator, the certificates of the NFs, of the AF 
 
 The answer is `every certificate fits its profile`. The key of the CA stays on that host, without a password: this is a test PKI.
 
-The NEF reads the keys of the CCF at start. Make them now, with the address of the free5GC host that the AF reaches; the script keeps what exists:
+The revocation service serves the CA of the CCF too, and the NEF reads the certificate of the tokens of the CCF at start. Make them now, with the address of the free5GC host that the AF reaches; the script keeps the keys that exist:
 
 ```bash
 ~/akma-free5gc/free5gc/scripts/make-capif-certs.sh ~/free5gc/cert 192.168.16.130
@@ -1130,7 +1250,7 @@ With free5GC stopped, on the free5GC host:
 ~/akma-free5gc/free5gc/scripts/prepare-util.sh
 ```
 
-`openapi` gets the `sbitls` package, which every NF, the AAnF, the CCF and the AF use, and the checks of the access tokens. `util` no longer writes the secrets of the TLS sessions to `log/<nf>sslkey.log` (F22).
+`openapi` gets the `sbitls` package, the TLS with OCSP and CRLs that every NF, the AAnF, the CCF and the AF use, and the checks of the access tokens. `util` no longer writes the secrets of the TLS sessions to `log/<nf>sslkey.log` (F22).
 
 Apply the patches. Each NF is rebuilt, and its original binary stays as `bin/<nf>.orig`:
 
@@ -1140,15 +1260,15 @@ for t in nrf amf ausf udm nef smf udr pcf nssf chf bsf config run test; do ~/akm
 
 The configurations move to `https`, with `sbi.fqdn`, `sbi.tls.ca` and the `nrfUri` by name. With `https`, an NF without `sbi.fqdn` does not start (TS 29.510 table 6.1.6.2.2-1 NOTE 1). Each NF has a fixed `nfInstanceId`, the one of its certificate, and `amfName` becomes the FQDN of the AMF.
 
-### 13.4 CRL service
+### 13.4 Revocation service
 
-Each end of a TLS connection downloads the CRL from the address in the certificate, `http://192.168.16.130:8030/sba-ca.crl`. Without the CRL, the connection is refused. On the AF host, build the service, which `deploy.sh` of section 3.4 copies with `config/crlcfg.yaml`:
+Each end of a TLS connection staples the OCSP response of its own certificate and checks the one of the peer (TS 33.210 cl. 6.2.2 and 6.2.3; the client staples in TLS 1.3 only). Without a response, it gets the CRL from the addresses in the certificate, first by LDAPv3 and then over HTTP (TS 33.310 cl. 6.1a). Without either, the connection is refused. One service does it all: the OCSP responder and the CRLs at `http://192.168.16.130:8030`, and the directory at `ldap://192.168.16.130:8389`. On the AF host, build it; `deploy.sh` of section 3.4 copies it with `config/crlcfg.yaml`:
 
 ```bash
 free5gc/scripts/build-crl.sh
 ```
 
-The `-crl` option of `run.sh` starts it before every NF. From now on, start free5GC like this:
+The `-crl` option of `run.sh` starts it before every NF. With the AAnF of part 3 and the CCF of part 12 installed, start free5GC like this:
 
 ```bash
 cd ~/free5gc && ./run.sh -crl -aanf -ccf
@@ -1169,11 +1289,13 @@ The commands of the other parts use the names:
 | Where | URI |
 |---|---|
 | NRF, in `--nrf` of `seed` | `https://nrf.5gc.mnc093.mcc208.3gppnetwork.org:8000` |
-| AAnF, in `--aanf` of `seed` and `aanfUri` of the AF | `https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010` |
+| AAnF, in `--aanf` of `seed` and `aanfList` of the AF | `https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010` |
 | NEF, discovered at the CCF | `https://nef.5gc.mnc093.mcc208.3gppnetwork.org:8000` |
 | CCF for the NEF (CAPIF-3/4) | `https://ccf.5gc.mnc093.mcc208.3gppnetwork.org:8020` |
 | CCF for the AF (CAPIF-1e) | `https://192.168.16.130:8020` |
-| CRL | `http://192.168.16.130:8030/sba-ca.crl`, `…/ccf-ca.crl` |
+| CCF for the API management function (CAPIF-5) | `https://ccf.5gc.mnc093.mcc208.3gppnetwork.org:8021`, at 192.168.16.130 |
+| OCSP responder | `http://192.168.16.130:8030/ocsp` |
+| CRL | `ldap://192.168.16.130:8389`, one entry per CA; `http://192.168.16.130:8030/sba-ca.crl`, `…/ccf-ca.crl` |
 
 On the free5GC host, `seed` uses the certificate of the role of each command, in `~/free5gc/cert/sba`. On the AF host, pass `--cert af/build/sba/af1.pem` to `retrieve`.
 
@@ -1181,16 +1303,35 @@ On the free5GC host, `seed` uses the certificate of the role of each command, in
 
 Start free5GC as in section 13.4. The screen must show:
 
-- from the CRL service, `Start CRL service (http, listen on 192.168.16.130:8030)`;
+- from the revocation service, `OCSP responder at /ocsp for sba-ca, ccf-ca`, `LDAP directory (ldap, listen on 192.168.16.130:8389) for sba-ca, ccf-ca` and `Start CRL service (http, listen on 192.168.16.130:8030)`;
+- from each NF, the OCSP response that it staples, such as `OCSP response for aanf.5gc.mnc093.mcc208.3gppnetwork.org (serial <n>): good, next update <time>`;
 - from the NFs, the URIs with names, such as `AAnF for Routing Indicator 0000: https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010 (discovered at the NRF)`.
+
+On the AF host, ask for the OCSP response of the certificate of the AF. The output ends with `Response verify OK` and `af/build/sba/af1.pem: good`:
+
+```bash
+openssl ocsp -sha256 -no_nonce -issuer af/build/sba/sba-ca.pem -cert af/build/sba/af1.pem -url http://192.168.16.130:8030/ocsp -CAfile af/build/sba/sba-ca.pem
+```
+
+The response that the AAnF staples, with `OCSP Response Status: successful (0x0)` and `Cert Status: good`:
+
+```bash
+openssl s_client -connect aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010 -status -cert af/build/sba/af1.pem -key af/build/sba/af1.key -CAfile af/build/sba/sba-ca.pem </dev/null | grep -E 'OCSP Response Status|Cert Status'
+```
+
+And the entry of the CA in the directory, with the names of its attributes. Without `certificateRevocationList;binary`, the CRL expired (section 13.2):
+
+```bash
+ldapsearch -x -LLL -H ldap://192.168.16.130:8389 -s base -A -b 'CN=SBA test CA,O=5gc.mnc093.mcc208.3gppnetwork.org,C=FR'
+```
 
 A client with a revoked certificate is refused in the handshake, and the server logs the reason. No NF writes `log/<nf>sslkey.log` any more.
 
 The tokens of the NRF are signed with `ES256`, with `sub` bound to the certificate of the NF that asked. The NRF checks each request against that certificate, and every producer checks `iss`, `aud`, `sub`, `exp` and the scopes of each operation. The policy of the AAnF names the NF instance IDs of the certificates of the AF and of the NEF, without source addresses ([sbi-tls.md](sbi-tls.md)).
 
-The NEF talks to the CCF at `https://ccf.5gc.mnc093.mcc208.3gppnetwork.org:8020`, over mutual TLS, and the CCF knows the NEF by the NF instance ID of its certificate. On CAPIF-2e, the certificate of the AF has to be the one of the invoker of the token, and `3gpp-akma` only accepts the tokens of the CCF. When an invoker offboards, the CCF revokes its certificate. The CCF refuses it at once; the NEF after `invokerCrlMaxAge`, 5 s in the example.
+The NEF talks to the CCF at `https://ccf.5gc.mnc093.mcc208.3gppnetwork.org:8020`, over mutual TLS, and the CCF knows the NEF by the NF instance ID of its certificate. On CAPIF-2e, the certificate of the AF has to be the one of the invoker of the token, and `3gpp-akma` only accepts the tokens of the CCF. When an invoker offboards, the CCF revokes its certificate, refuses it at once and tells the NEF (section 12.3).
 
-If an NF stops right after it starts, look at its first lines: `sbi.fqdn is required with https` is a configuration without `sbi.fqdn`; a TLS or CRL error is usually a name missing in `/etc/hosts`, the CRL service down, or a CRL older than one week (section 13.2).
+If an NF stops right after it starts, look at its first lines: `sbi.fqdn is required with https` is a configuration without `sbi.fqdn`; a TLS or CRL error is usually a name missing in `/etc/hosts`, the revocation service down, or a CRL older than one week (section 13.2). The service itself does not start without the files of `make-capif-certs.sh`.
 
 `e2e.sh` (part 8) checks all of this. Its step R1s tests each port of the SBI without the Go code of this repository, and `seed` against an `openssl s_server`.
 
@@ -1200,57 +1341,123 @@ If an NF stops right after it starts, look at its first lines: `sbi.fqdn is requ
 - The BSF has its patch and its certificate, but `run.sh` only starts it with `-bsf`.
 - The free5GC test bench keeps the SBI on `http`.
 - `apiPrefix` still carries the whole URI, now with the name, as free5GC does (F24).
-- Revocation by CRL over HTTP only, without OCSP or OCSP stapling. No automatic enrolment of certificates (TS 33.310 cl. 10): they come from the script.
+- The directory is read only and has one entry per CA, without TLS or users; the peers follow no LDAP referral.
+- No automatic enrolment of certificates (TS 33.310 cl. 10): they come from the script.
 
 ---
 
-## 14. Upgrading from V2
+## 14. Upgrading from V3
 
-For a host that runs V2 of this repository. The patches of V2 did not change; V3 adds patches to every series: `openapi/0004` to `0008`, `util/0001`, and new patches for the NRF, AMF, AUSF, UDM, NEF, SMF, UDR, PCF, NSSF, CHF, BSF, the configuration, `run.sh` and the test bench. The UERANSIM patches are the same. `patch-nf.sh` reverses exactly the patches it finds, so each V2 set is reverted with a V2 copy first.
+For hosts that run V3 of this repository. The patches of V3 did not change. V4 adds patches to the series of `openapi`, the configuration, the NEF, the AUSF, the UDM, the UDR and UERANSIM; the ones of the other NFs, of `run.sh`, of the test bench and of `util` are the same. V4 also changes the certificates, the configurations of the revocation service, of the AAnF, of the CCF and of the AF, and the client of the UE.
 
-### 14.1 free5GC host
+This part was rehearsed on copies of the sources: the patches, the builds of the NFs and of the tools, and the certificates, not the build of UERANSIM nor a running core. For V2, follow first part 14 of the [guide of V3](https://github.com/florianoneto07/akma-free5gc/blob/v3.0.0/docs/install.md#14-upgrading-from-v2).
 
-With free5GC and the AAnF stopped, keep a copy of the V2 patches before updating the clone:
+### 14.1 free5GC and UERANSIM
+
+Stop free5GC, the AAnF, the gNB and the UE.
+
+If you changed a file of `~/free5gc/config` after the patches, such as `amfcfg.yaml` and `smfcfg.yaml` for part 10 or your addresses in `nefcfg.yaml`, undo those lines now, and set them again after the new patches: `patch-nf.sh` refuses files with local changes.
+
+`patch-nf.sh` and `patch-ueransim.sh` reverse exactly the patches they find, so revert the series that grow **before** you update the clone. On the free5GC host:
 
 ```bash
-cp -r ~/akma-free5gc/free5gc/patches ~/akma-v2-patches
+for t in config nef ausf udm udr; do ~/akma-free5gc/free5gc/scripts/patch-nf.sh $t revert; done
 ```
 
-Revert the V2 sets with it:
+On the UERANSIM host:
 
 ```bash
-for nf in test run config nef amf ausf udm nrf; do ~/akma-free5gc/free5gc/scripts/patch-nf.sh $nf revert ~/akma-v2-patches/$nf; done
+~/akma-free5gc/af/scripts/patch-ueransim.sh revert
 ```
 
-Update the clone to V3:
+If the clone is already on V4, take the patches of V3 from its tag, and give their directory as the last argument of each command, `~/akma-v3/free5gc/patches/$t` for `patch-nf.sh` and `~/akma-v3/af/ue/ueransim/patches` for `patch-ueransim.sh`:
+
+```bash
+git -C ~/akma-free5gc worktree add --detach ~/akma-v3 v3.0.0
+```
+
+Update the clone, on every host. If `git pull` refuses because you changed a configuration, keep your copy, restore the file with `git checkout`, pull, and set your values again (section 1.2):
 
 ```bash
 cd ~/akma-free5gc && git pull
 ```
 
-If part 10 moved N2 and N3 to the host address, undo those lines of `config/amfcfg.yaml` and `config/smfcfg.yaml` now, and set them again after the next step: the patches of V3 change those files, and `patch-nf.sh` refuses files with local changes.
+On the free5GC host, make the two copies of `openapi` again and apply the series:
 
-Then do sections 13.1 to 13.5. Section 13.3 prepares `openapi` and `util` again and applies every series.
+```bash
+~/akma-free5gc/free5gc/scripts/prepare-openapi.sh
+```
 
-### 14.2 AAnF and CCF
+```bash
+~/akma-free5gc/free5gc/scripts/prepare-openapi.sh ~/akma-free5gc/free5gc/build/openapi-test v1.2.5-0.20260527003827-02dc71b4d94f
+```
 
-Build and install the AAnF, `seed` and the CRL service again (sections 3.1 and 3.4). The V3 `aanfcfg.yaml` runs the SBI over TLS by name, with `sbi.fqdn`, `sbi.tls`, the `nfInstanceId` of its certificate and `heartBeatTimer`, and the policies name the NF instance IDs of the certificates of the AF and of the NEF in place of source addresses. Replace the installed file with `--force-config`, which shows the differences first, and set your addresses again (section 1.2):
+```bash
+for t in config nef ausf udm udr; do ~/akma-free5gc/free5gc/scripts/patch-nf.sh $t apply; done
+```
+
+That rebuilds four NFs. The others change only in `openapi`, which the `make` of free5GC does not look at, so force them. An NF without the new `openapi` staples no OCSP response, and its peers refuse the new certificate, which requires one:
+
+```bash
+cd ~/free5gc && make -B nrf amf smf udr pcf udm nssf ausf chf nef bsf
+```
+
+Make the certificates again. The CAs stay, and every other certificate gets its new extensions:
+
+```bash
+~/akma-free5gc/free5gc/scripts/make-sba-certs.sh ~/free5gc/cert/sba ~/akma-free5gc/free5gc/config/sba-entities.conf
+```
+
+```bash
+~/akma-free5gc/free5gc/scripts/make-capif-certs.sh ~/free5gc/cert 192.168.16.130
+```
+
+```bash
+~/akma-free5gc/free5gc/scripts/make-sba-certs.sh ~/free5gc/cert/sba ~/akma-free5gc/free5gc/config/sba-entities.conf check
+```
+
+Replace the configuration of the CCF, and set your addresses again (section 1.2):
+
+```bash
+cp ~/akma-free5gc/free5gc/config/ccfcfg.yaml ~/free5gc/config/
+```
+
+On the UERANSIM host, apply the patches and run the self-test of section 7.2:
+
+```bash
+~/akma-free5gc/af/scripts/patch-ueransim.sh apply
+```
+
+### 14.2 AF host
+
+The clone is already on V4 (section 14.1). If you keep a configuration of your own for the AF, change two keys: `aanfList` replaces `aanfUri`, and `capif` is a list, with a `domain` in each entry. The AF does not start with the old forms.
+
+Add the name of the CCF of section 13.1 to `/etc/hosts`, install `ldap-utils`, and build everything again. `make-test-ca.sh` makes a new CA for K.2, with a P-384 key:
+
+```bash
+free5gc/scripts/build-aanf.sh && free5gc/scripts/build-crl.sh && free5gc/scripts/build-ccf.sh
+```
+
+```bash
+af/scripts/make-test-ca.sh && af/scripts/build-af.sh
+```
+
+Install the AAnF, the revocation service and `seed`. `--force-config` replaces `aanfcfg.yaml` and `crlcfg.yaml`, and shows the differences first; set your addresses again:
 
 ```bash
 free5gc/scripts/deploy.sh user@192.168.16.130 --force-config
 ```
 
-Then install the CCF (part 12).
-
-### 14.3 AF host
-
-Update the clone, add the names of section 13.1 and copy the certificates of section 13.5. Build the AF again:
-
 ```bash
-af/scripts/build-af.sh
+scp free5gc/build/bin/ccf user@192.168.16.130:free5gc/bin/ccf
 ```
 
-`af/config/afcfg.yaml` reaches the AAnF by name, with the certificate of the AF (`sbiTls`). The AF outside the operator network is now an API invoker of the CCF, with `af/config/afcfg-capif.yaml`: `afcfg-external.yaml` and the SSH tunnel to the NRF of V2 are gone. Then run `af/scripts/e2e.sh` (part 8): `333 passed, 0 failed`.
+Then:
+
+1. copy the certificates of section 13.5 again;
+2. copy `uaclient` and `ca.pem` to the UERANSIM host (section 7.3): the client of V3 does not check the revocation, and the CA of K.2 is a new one;
+3. issue a new onboarding credential for the AF in CAPIF mode (section 12.2): it onboards again;
+4. run `af/scripts/e2e.sh` (part 8): `469 passed, 0 failed`.
 
 ---
 
@@ -1280,6 +1487,10 @@ sudo ~/akma-free5gc/af/scripts/ue-netns.sh down
 
 ```bash
 ~/akma-free5gc/free5gc/scripts/provision-akma-subscriber.sh imsi-208930000000001 --revoke
+```
+
+```bash
+~/akma-free5gc/free5gc/scripts/provision-gpsi.sh imsi-208930000000001 --remove
 ```
 
 `revert` restores the original binaries from `bin/<nf>.orig`. These are new files: remove them by hand.

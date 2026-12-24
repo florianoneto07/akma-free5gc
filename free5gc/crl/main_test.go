@@ -20,7 +20,7 @@ func TestHandler(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub.crl"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(handler(dir, &logger{}))
+	server := httptest.NewServer(handler(dir, nil, &logger{}))
 	defer server.Close()
 
 	cases := []struct {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -91,10 +92,13 @@ type testAF struct {
 	clock *clock
 }
 
+// testAanfList is an AAnF that is never reached: the tests give their keys.
+var testAanfList = []config.Aanf{{URI: "http://127.0.0.1:1", RoutingIndicators: []string{"0000"}}}
+
 func settings(t *testing.T, mutate func(*config.Configuration)) *config.Settings {
 	t.Helper()
 	c := config.Config{Configuration: config.Configuration{
-		FQDN: testFQDN, UaStarID: "FF00000001", Listen: "127.0.0.1:0", AanfURI: "http://127.0.0.1:1",
+		FQDN: testFQDN, UaStarID: "FF00000001", Listen: "127.0.0.1:0", AanfList: testAanfList,
 	}}
 	if mutate != nil {
 		mutate(&c.Configuration)
@@ -230,6 +234,21 @@ func TestKeyNotAvailable(t *testing.T) {
 	af := newTestAF(t, nil)
 	af.aanf.err = aanf.ErrKeyNotAvailable
 	assertRejected(t, af, http.StatusForbidden, CauseAkmaKeyNotAvailable)
+}
+
+// TestNotServed: an A-KID that no AAnF of the configuration serves is
+// refused like one without K_AKMA, and the log says no request was sent
+// (TS 33.535 cl. 6.7).
+func TestNotServed(t *testing.T) {
+	logs := captureLog(t)
+	af := newTestAF(t, nil)
+	af.aanf.err = fmt.Errorf("%w: no AAnF for the Routing Indicator 012", aanf.ErrNotServed)
+	assertRejected(t, af, http.StatusForbidden, CauseAkmaKeyNotAvailable)
+	want := "A-KID " + testAKid + " refused without a request for its K_AF: A-KID not served by the configuration: " +
+		"no AAnF for the Routing Indicator 012"
+	if !strings.Contains(logs.String(), want) {
+		t.Fatalf("no %q in the log:\n%s", want, logs)
+	}
 }
 
 func TestAanfUnavailable(t *testing.T) {
@@ -411,6 +430,16 @@ func TestExpiredOnArrival(t *testing.T) {
 	if !errors.As(err, &rej) || rej.Status != http.StatusServiceUnavailable {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+// captureLog sends the log of the AF to a buffer for the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	out := logger.Log.Out
+	logger.Log.SetOutput(&buf)
+	t.Cleanup(func() { logger.Log.SetOutput(out) })
+	return &buf
 }
 
 // TestNoKeyInLogs runs successful and failed exchanges at trace level and

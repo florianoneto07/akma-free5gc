@@ -1,0 +1,12 @@
+diff --git a/nefcfg.yaml b/nefcfg.yaml
+index 94b4e57..592ce13 100644
+--- a/nefcfg.yaml
++++ b/nefcfg.yaml
+@@ -55,6 +55,7 @@ configuration:
+     invokerCrl: true # the CCF signs the CRL of their CA (TS 33.310 cl. 6.3.1)
+     invokerCrlMaxAge: 5s # how soon the NEF sees that an API invoker offboarded (TS 33.122 cl. 6.8)
+     allowNrfTokens: false # 3gpp-akma only with access tokens of the CCF (TS 29.522 cl. 7.2)
++    goneInvokerRetention: 1h # tokens of an offboarded or revoked API invoker refused (TS 33.122 cl. 6.8 step 8)
+ 
+ logger: # log output setting
+   enable: true # true or false

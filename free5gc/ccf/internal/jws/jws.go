@@ -2,13 +2,15 @@
 // onboarding credentials and on the access tokens, with the JWS profile of
 // TS 33.210 cl. 6.3.3.1: the "alg" ES256 and the "kid" header parameter
 // "shall be supported"; "none" and the "jwk" header parameter "shall not be
-// supported".
+// supported". The access tokens also carry "x5t#S256", which "should be
+// supported" (TS 33.210 cl. 6.3.3.4).
 package jws
 
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -39,15 +41,31 @@ func Thumbprint(pub *ecdsa.PublicKey) (string, error) {
 	return enc.EncodeToString(sum[:]), nil
 }
 
+// X5tS256 returns the "x5t#S256" header parameter of cert: the base64url
+// SHA-256 thumbprint of its DER encoding (RFC 7515 cl. 4.1.8).
+func X5tS256(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
 // Sign returns claims as a JWS in compact serialization (RFC 7515 cl. 7.1),
 // signed with ES256 by key, with the thumbprint of the key as "kid".
 func Sign(claims jwt.Claims, key *ecdsa.PrivateKey) (string, error) {
+	return SignWithX5t(claims, key, "")
+}
+
+// SignWithX5t is Sign with, when x5t is not empty, the "x5t#S256" header
+// parameter of the certificate of key (TS 33.210 cl. 6.3.3.4).
+func SignWithX5t(claims jwt.Claims, key *ecdsa.PrivateKey, x5t string) (string, error) {
 	kid, err := Thumbprint(&key.PublicKey)
 	if err != nil {
 		return "", err
 	}
 	t := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
 	t.Header["kid"] = kid
+	if x5t != "" {
+		t.Header["x5t#S256"] = x5t
+	}
 	return t.SignedString(key)
 }
 

@@ -56,8 +56,10 @@ func (p *Processor) RegisterAnchorKey(c *gin.Context, req *models.AkmaKeyInfo) {
 // 5.1.6.2.2-1.
 func validateAkmaKeyInfo(req *models.AkmaKeyInfo) *models.ProblemDetails {
 	var missing []models.InvalidParam
-	// The AAnF does not support AKMA_GPSI_Support: "only the supi
-	// attribute shall be present".
+	// The registration carries the SUPI only (TS 33.535 cl. 6.1 step 4 and
+	// cl. 7.1.2), also with AKMA_GPSI_Support, which TS 29.535
+	// cl. 4.2.2.2.2 allows to replace with the GPSI: the AUSF has no GPSI
+	// (TS 33.535 cl. 4.2.4).
 	if req.Supi == "" {
 		missing = append(missing, util.Param("/supi", "required"))
 	}
@@ -72,7 +74,7 @@ func validateAkmaKeyInfo(req *models.AkmaKeyInfo) *models.ProblemDetails {
 	}
 	if req.Gpsi != "" {
 		return util.Problem(http.StatusBadRequest, util.CauseOptionalIEIncorrect, "",
-			util.Param("/gpsi", "the AKMA_GPSI_Support feature is not supported"))
+			util.Param("/gpsi", "the registration carries the SUPI only"))
 	}
 	if !suppFeatPattern.MatchString(req.SuppFeat) {
 		return util.Problem(http.StatusBadRequest, util.CauseOptionalIEIncorrect, "",

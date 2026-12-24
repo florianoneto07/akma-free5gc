@@ -1,0 +1,361 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e4babf1..a468f6f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6,6 +6,13 @@ set(CMAKE_C_STANDARD 11)
+ 
+ include_directories(src)
+ 
++#################### UTF8PROC ####################
++# Normalization Form KC of the FQDN of an AF in the K_AF derivation (3GPP TS 33.220 Annex B.2.1.2), by utf8proc
++# (MIT license), which af/scripts/patch-ueransim.sh of the AKMA patches puts in src/utf8proc
++
++add_library(utf8proc STATIC src/utf8proc/utf8proc.c)
++target_compile_definitions(utf8proc PUBLIC UTF8PROC_STATIC)
++
+ #################### SUB DIRECTORIES ####################
+ 
+ add_subdirectory(src/ext)
+diff --git a/src/akma_selftest.cpp b/src/akma_selftest.cpp
+index 93cb475..e1ac9ed 100644
+--- a/src/akma_selftest.cpp
++++ b/src/akma_selftest.cpp
+@@ -1,6 +1,7 @@
+ //
+ // AKMA self-test of the ME: checks the K_AKMA, A-TID, A-KID and K_AF derivations of nr-ue (3GPP TS 33.535 Annex A)
+-// against the AKMA test vectors (shared/akma/testdata/vectors.json).
++// against the AKMA test vectors (shared/akma/testdata/vectors.json), and the FQDN of the AF in Normalization Form KC
++// (3GPP TS 33.220 Annex B.2.1.2).
+ //
+ // Usage: nr-akma-selftest <vectors.json>
+ //
+@@ -8,6 +9,7 @@
+ #include <cstdio>
+ #include <exception>
+ #include <string>
++#include <vector>
+ 
+ #include <ue/nas/keys.hpp>
+ #include <yaml-cpp/yaml.h>
+@@ -41,7 +43,7 @@ int main(int argc, char **argv)
+         return 2;
+     }
+ 
+-    int passed = 0, refused = 0, failed = 0;
++    int passed = 0, failed = 0;
+     for (const auto &v : doc["vectors"])
+     {
+         auto name = v["name"].as<std::string>();
+@@ -69,16 +71,21 @@ int main(int argc, char **argv)
+             std::printf("FAIL %s: A-KID %s\n", name.c_str(), aKid.c_str());
+             ok = false;
+         }
+-        if (!keys::IsValidAfFqdn(fqdn))
++        // P0 of K_AF: the FQDN in NFKC and the Ua* security protocol identifier (TS 33.535 Annex A.4).
++        std::string normalized{};
++        if (!keys::NormalizeAfFqdn(fqdn, normalized))
+         {
+-            // No NFKC in the UE (TS 33.220 B.2.1.2): a non-ASCII FQDN is refused.
+-            std::printf("%s %s: K_AF not derived, FQDN not ASCII (no NFKC in the UE)\n", ok ? "REFUSED" : "FAIL", name.c_str());
+-            if (ok)
+-                refused++;
+-            else
+-                failed++;
++            std::printf("FAIL %s: FQDN refused\n", name.c_str());
++            failed++;
+             continue;
+         }
++        auto p0 =
++            OctetString::Concat(OctetString{std::vector<uint8_t>{normalized.begin(), normalized.end()}}, uaStarId);
++        if (Lower(p0.toHexString()) != Lower(v["af_id_kdf_param"].as<std::string>()))
++        {
++            std::printf("FAIL %s: AF_ID in NFKC\n", name.c_str());
++            ok = false;
++        }
+         if (Lower(keys::CalculateKAf(kAkma, fqdn, uaStarId).toHexString()) != Lower(v["k_af"].as<std::string>()))
+         {
+             std::printf("FAIL %s: K_AF\n", name.c_str());
+@@ -92,6 +99,45 @@ int main(int argc, char **argv)
+         else
+             failed++;
+     }
+-    std::printf("%d passed, %d refused (FQDN not ASCII), %d failed\n", passed, refused, failed);
+-    return failed == 0 && passed > 0 ? 0 : 1;
++
++    // FQDNs of an AF: NFKC, then a DNS name in UTF-8; an empty result is a refused FQDN.
++    struct FqdnCase
++    {
++        const char *name;
++        std::string in;
++        std::string out;
++    };
++    const FqdnCase fqdnCases[] = {
++        {"ASCII", "af1.akma.example", "af1.akma.example"},
++        {"fullwidth letters and digit", "\xef\xbd\x81\xef\xbd\x86\xef\xbc\x91.akma.example", "af1.akma.example"},
++        {"e and combining acute accent", "cafe\xcc\x81.akma.example", "caf\xc3\xa9.akma.example"},
++        {"fullwidth full stop", "af1\xef\xbc\x8e" "akma.example", "af1.akma.example"},
++        {"A-label", "xn--caf-dma.akma.example", "xn--caf-dma.akma.example"},
++        {"empty", "", ""},
++        {"empty label", "af1..akma.example", ""},
++        {"trailing dot", "af1.akma.example.", ""},
++        {"leading hyphen", "-af1.akma.example", ""},
++        {"trailing hyphen", "af1-.akma.example", ""},
++        {"space", "af 1.akma.example", ""},
++        {"no-break space, a space after NFKC", "af\xc2\xa0" "1.akma.example", ""},
++        {"at sign", "af1@akma.example", ""},
++        {"not UTF-8", "\xff" "af1.akma.example", ""},
++        {"ASCII label of 64 octets", std::string(64, 'a') + ".example", ""},
++    };
++    int fqdnPassed = 0, fqdnFailed = 0;
++    for (const auto &c : fqdnCases)
++    {
++        std::string normalized{};
++        bool accepted = keys::NormalizeAfFqdn(c.in, normalized);
++        bool ok = c.out.empty() ? !accepted : accepted && normalized == c.out;
++        std::printf("%s FQDN %s: %s\n", ok ? "PASS" : "FAIL", c.name, accepted ? "accepted" : "refused");
++        if (ok)
++            fqdnPassed++;
++        else
++            fqdnFailed++;
++    }
++
++    std::printf("%d vectors passed, %d failed; %d FQDN checks passed, %d failed\n", passed, failed, fqdnPassed,
++                fqdnFailed);
++    return failed == 0 && fqdnFailed == 0 && passed > 0 ? 0 : 1;
+ }
+diff --git a/src/ue.cpp b/src/ue.cpp
+index 16ec196..8313c10 100644
+--- a/src/ue.cpp
++++ b/src/ue.cpp
+@@ -126,11 +126,14 @@ static void ReadAkmaKeyService(const YAML::Node &node, nr::ue::UeConfig &config)
+             auto dot = afId.rfind('.');
+             std::string id = dot == std::string::npos ? "" : afId.substr(dot + 1);
+             std::transform(id.begin(), id.end(), id.begin(), [](unsigned char c) { return std::toupper(c); });
+-            if (dot == std::string::npos || !nr::ue::keys::IsValidAfFqdn(afId.substr(0, dot)) || id.size() != 10 ||
+-                id.find_first_not_of("0123456789ABCDEF") != std::string::npos)
++            // The FQDN in NFKC (3GPP TS 33.220 Annex B.2.1.2): AF_IDs equal after NFKC have one K_AF, and are one
++            // AF_ID of the policy.
++            std::string fqdn{};
++            if (dot == std::string::npos || !nr::ue::keys::NormalizeAfFqdn(afId.substr(0, dot), fqdn) ||
++                id.size() != 10 || id.find_first_not_of("0123456789ABCDEF") != std::string::npos)
+                 throw std::runtime_error("akmaKeyService: invalid AF_ID " + afId +
+                                          ", expected <FQDN>.<10 hexadecimal digits>");
+-            afId = afId.substr(0, dot + 1) + id;
++            afId = fqdn + "." + id;
+             if (!seen.insert(afId).second)
+                 throw std::runtime_error("akmaKeyService: AF_ID " + afId +
+                                          " is given to more than one application (TS 33.535 cl. 4.4.3)");
+diff --git a/src/ue/CMakeLists.txt b/src/ue/CMakeLists.txt
+index 3330fe5..7c92d68 100644
+--- a/src/ue/CMakeLists.txt
++++ b/src/ue/CMakeLists.txt
+@@ -4,4 +4,4 @@ file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS *.cpp)
+ add_library(ue ${HDR_FILES} ${SRC_FILES})
+ 
+ target_compile_options(ue PRIVATE -Wall -Wextra -pedantic -Wno-unused-parameter)
+-target_link_libraries(ue common-lib)
++target_link_libraries(ue common-lib utf8proc)
+diff --git a/src/ue/app/akma_service.cpp b/src/ue/app/akma_service.cpp
+index f4cf1cc..141b915 100644
+--- a/src/ue/app/akma_service.cpp
++++ b/src/ue/app/akma_service.cpp
+@@ -183,10 +183,13 @@ std::string AkmaKeyService::handle(const std::string &line, int uid, const std::
+     if (verb != "KAF" || fqdn.empty() || uaStarId.empty() || (in >> extra))
+         return "ERR BAD_REQUEST";
+     uaStarId = Upper(uaStarId);
+-    if (!keys::IsValidAfFqdn(fqdn) || uaStarId.size() != 10 ||
++    // The FQDN in NFKC (3GPP TS 33.220 Annex B.2.1.2), as the AF_IDs of the policy: another form of the same AF_ID
++    // gets the same K_AF, so it is the same AF_ID for the policy.
++    std::string afFqdn{};
++    if (!keys::NormalizeAfFqdn(fqdn, afFqdn) || uaStarId.size() != 10 ||
+         uaStarId.find_first_not_of("0123456789ABCDEF") != std::string::npos)
+         return "ERR BAD_REQUEST";
+-    std::string afId = fqdn + "." + uaStarId;
++    std::string afId = afFqdn + "." + uaStarId;
+ 
+     // The application: same user and same executable; failing that, same user and no executable in the policy.
+     const UeConfig::AkmaApplication *application = nullptr;
+@@ -213,7 +216,7 @@ std::string AkmaKeyService::handle(const std::string &line, int uid, const std::
+ 
+     auto promise = std::make_shared<std::promise<AkmaKafResult>>();
+     auto future = promise->get_future();
+-    m_base->appTask->push(std::make_unique<NmUeAkmaKafRequest>(fqdn, uaStarId, promise));
++    m_base->appTask->push(std::make_unique<NmUeAkmaKafRequest>(afFqdn, uaStarId, promise));
+     if (future.wait_for(std::chrono::milliseconds(REQUEST_TIMEOUT_MS)) != std::future_status::ready)
+         return "ERR UNAVAILABLE";
+     AkmaKafResult result = future.get();
+diff --git a/src/ue/app/akma_service.hpp b/src/ue/app/akma_service.hpp
+index a454964..b9c2b18 100644
+--- a/src/ue/app/akma_service.hpp
++++ b/src/ue/app/akma_service.hpp
+@@ -19,8 +19,8 @@ namespace nr::ue
+ // (SO_PEERCRED), and the policy of the UE configuration says which AF_IDs each application may get:
+ // an application only gets the K_AF of its own AF_IDs, and K_AKMA never leaves the ME (TS 33.535 cl. 4.4.3).
+ //
+-// Protocol, one ASCII line per request and per answer:
+-//   KAF <AF FQDN> <Ua* security protocol id, 10 hexadecimal digits>
++// Protocol, one line of UTF-8 per request and per answer:
++//   KAF <AF FQDN, put in NFKC by the ME> <Ua* security protocol id, 10 hexadecimal digits>
+ //   OK a-kid=<A-KID> af-id=<AF_ID> k-af=<64 hexadecimal digits>
+ //   ERR <AKMA_DISABLED | NO_KEY_MATERIAL | BAD_REQUEST | NOT_AUTHORIZED | UNAVAILABLE>
+ class AkmaKeyService
+diff --git a/src/ue/app/cmd_handler.cpp b/src/ue/app/cmd_handler.cpp
+index 1789ba1..f9306f6 100644
+--- a/src/ue/app/cmd_handler.cpp
++++ b/src/ue/app/cmd_handler.cpp
+@@ -130,10 +130,12 @@ AkmaKafResult UeCmdHandler::deriveAkmaKaf(const std::string &afFqdn, const std::
+         result.detail = "No AKMA key material: no successful primary authentication";
+         return result;
+     }
+-    if (!keys::IsValidAfFqdn(afFqdn))
++    // The FQDN in NFKC (3GPP TS 33.220 Annex B.2.1.2): the AF_ID of the K_AF.
++    std::string fqdn{};
++    if (!keys::NormalizeAfFqdn(afFqdn, fqdn))
+     {
+         result.cause = "BAD_REQUEST";
+-        result.detail = "AF FQDN must be an ASCII DNS name (no NFKC in the UE)";
++        result.detail = "AF FQDN must be a DNS name in UTF-8";
+         return result;
+     }
+     if (uaStarId.size() != 10 || uaStarId.find_first_not_of("0123456789ABCDEF") != std::string::npos)
+@@ -142,8 +144,8 @@ AkmaKafResult UeCmdHandler::deriveAkmaKaf(const std::string &afFqdn, const std::
+         result.detail = "Ua* security protocol identifier must be 10 hexadecimal digits";
+         return result;
+     }
+-    result.kAf = keys::CalculateKAf(nsCtx->keys.kAkma, afFqdn, OctetString::FromHex(uaStarId));
+-    result.afId = afFqdn + "." + uaStarId;
++    result.kAf = keys::CalculateKAf(nsCtx->keys.kAkma, fqdn, OctetString::FromHex(uaStarId));
++    result.afId = fqdn + "." + uaStarId;
+     result.aKid = nsCtx->keys.aKid;
+     m_base->logBase->makeUniqueLogger(m_base->config->getLoggerPrefix() + "app")
+         ->info("AKMA K_AF derived for AF_ID[%s], A-KID[%s]", result.afId.c_str(), result.aKid.c_str());
+diff --git a/src/ue/nas/keys.cpp b/src/ue/nas/keys.cpp
+index 9cebc49..02a3a43 100644
+--- a/src/ue/nas/keys.cpp
++++ b/src/ue/nas/keys.cpp
+@@ -9,6 +9,7 @@
+ #include "keys.hpp"
+ #include <lib/crypt/crypt.hpp>
+ #include <stdexcept>
++#include <utf8proc/utf8proc.h>
+ 
+ static const int N_NAS_enc_alg = 0x01;
+ static const int N_NAS_int_alg = 0x02;
+@@ -215,36 +216,77 @@ void DeriveAkmaKeys(const UeConfig &ueConfig, NasSecurityContext &nasSecurityCon
+     keys.aKid = ConstructAKid(routingIndicator, CalculateATid(keys.kAusf, imsi), ueConfig.hplmn);
+ }
+ 
+-bool IsValidAfFqdn(const std::string &fqdn)
++// A DNS name in UTF-8: labels of ALPHA, DIGIT and characters outside ASCII (utf8-rtext, RFC 7542 clause 2.2) with
++// inner hyphens. The lengths of RFC 1035 apply to the labels and names in ASCII; the length of a label outside ASCII
++// is the one of its A-label (RFC 5890), which only an IDNA conversion gives.
++static bool IsUtf8DnsName(const std::string &name)
+ {
+-    if (fqdn.empty() || fqdn.size() > 253)
++    if (name.empty())
+         return false;
++    bool ascii = true;
+     size_t start = 0;
+     while (true)
+     {
+-        size_t end = fqdn.find('.', start);
+-        std::string label = fqdn.substr(start, end == std::string::npos ? std::string::npos : end - start);
+-        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-')
++        size_t end = name.find('.', start);
++        std::string label = name.substr(start, end == std::string::npos ? std::string::npos : end - start);
++        if (label.empty() || label.front() == '-' || label.back() == '-')
+             return false;
++        bool labelAscii = true;
+         for (char c : label)
+         {
+-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'))
++            auto u = static_cast<unsigned char>(c);
++            if (u >= 0x80)
++                labelAscii = false;
++            else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'))
+                 return false;
+         }
++        if (labelAscii && label.size() > 63)
++            return false;
++        ascii = ascii && labelAscii;
+         if (end == std::string::npos)
+-            return true;
++            break;
+         start = end + 1;
+     }
++    return !ascii || name.size() <= 253;
++}
++
++bool NormalizeAfFqdn(const std::string &afFqdn, std::string &normalized)
++{
++    if (afFqdn.empty())
++        return false;
++    // Normalization Form KC, the options of utf8proc_NFKC; a string that is not UTF-8 is an error.
++    utf8proc_uint8_t *out = nullptr;
++    utf8proc_ssize_t n = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t *>(afFqdn.data()),
++                                      static_cast<utf8proc_ssize_t>(afFqdn.size()), &out,
++                                      UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_COMPAT);
++    if (n < 0 || out == nullptr)
++    {
++        utf8proc_free(out);
++        return false;
++    }
++    std::string s(reinterpret_cast<const char *>(out), static_cast<size_t>(n));
++    utf8proc_free(out);
++    if (!IsUtf8DnsName(s))
++        return false;
++    normalized = std::move(s);
++    return true;
++}
++
++bool IsValidAfFqdn(const std::string &fqdn)
++{
++    std::string normalized;
++    return NormalizeAfFqdn(fqdn, normalized);
+ }
+ 
+ OctetString CalculateKAf(const OctetString &kAkma, const std::string &afFqdn, const OctetString &uaStarId)
+ {
+-    if (!IsValidAfFqdn(afFqdn))
+-        throw std::runtime_error("AF FQDN is not an ASCII DNS name");
++    std::string fqdn;
++    if (!NormalizeAfFqdn(afFqdn, fqdn))
++        throw std::runtime_error("AF FQDN is not a DNS name in UTF-8");
+     if (uaStarId.length() != 5)
+         throw std::runtime_error("Ua* security protocol identifier must have 5 octets");
+     OctetString s[1];
+-    s[0] = OctetString::Concat(crypto::EncodeKdfString(afFqdn), uaStarId);
++    s[0] = OctetString::Concat(crypto::EncodeKdfString(fqdn), uaStarId);
+     return crypto::CalculateKdfKey(kAkma, FC_K_AF, s, 1);
+ }
+ 
+diff --git a/src/ue/nas/keys.hpp b/src/ue/nas/keys.hpp
+index ffd8d4c..d21baf6 100644
+--- a/src/ue/nas/keys.hpp
++++ b/src/ue/nas/keys.hpp
+@@ -98,14 +98,21 @@ std::string ConstructAKid(const std::string &routingIndicator, const OctetString
+ void DeriveAkmaKeys(const UeConfig &ueConfig, NasSecurityContext &nasSecurityContext);
+ 
+ /**
+- * Checks that an AF FQDN can enter the K_AF derivation in the UE: an ASCII DNS name. The UE does not apply NFKC
+- * (3GPP TS 33.220 Annex B.2.1.2), so non-ASCII names are refused
++ * Puts the FQDN of an AF in the form of the K_AF derivation: a character string in UTF-8 with Normalization Form KC
++ * (3GPP TS 33.220 Annex B.2.1.2; TS 33.535 Annex A.4), by utf8proc. Returns false when afFqdn is not UTF-8 or, after
++ * NFKC, not a DNS name: labels of letters, digits, hyphens and characters outside ASCII (the utf8-rtext of RFC 7542),
++ * not starting or ending with a hyphen; a label in ASCII has at most 63 octets and a name in ASCII at most 253
++ */
++bool NormalizeAfFqdn(const std::string &afFqdn, std::string &normalized);
++
++/**
++ * Checks that an AF FQDN can enter the K_AF derivation in the UE (NormalizeAfFqdn)
+  */
+ bool IsValidAfFqdn(const std::string &fqdn);
+ 
+ /**
+- * Calculates K_AF from K_AKMA as specified in 3GPP TS 33.535 Annex A.4: P0 is the AF_ID, the FQDN of the AF followed
+- * by the five octets of the Ua* security protocol identifier (3GPP TS 33.220 Annex H)
++ * Calculates K_AF from K_AKMA as specified in 3GPP TS 33.535 Annex A.4: P0 is the AF_ID, the FQDN of the AF in NFKC
++ * (NormalizeAfFqdn) followed by the five octets of the Ua* security protocol identifier (3GPP TS 33.220 Annex H)
+  */
+ OctetString CalculateKAf(const OctetString &kAkma, const std::string &afFqdn, const OctetString &uaStarId);
+ 

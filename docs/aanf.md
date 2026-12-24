@@ -11,7 +11,7 @@ The AAnF here is a new NF with the layout of the free5GC v4.2.3 NFs (`cmd`, `pkg
 | `free5gc/aanf/pkg/service/init.go` | life cycle: context, SBI server, registration at the NRF and deregistration |
 | `free5gc/aanf/internal/context/context.go` | NF context, token checks, AF and NEF policies |
 | `free5gc/aanf/internal/context/akma_context.go` | storage of the AKMA contexts |
-| `free5gc/aanf/internal/sbi/` | SBI server (mutual TLS, or h2c with `http`), routes, protocol errors, the headers of TS 29.500, the three operations, Nnrf_NFManagement with the heart-beat, the client of the UDM |
+| `free5gc/aanf/internal/sbi/` | SBI server (mutual TLS, or h2c with `http`), routes, protocol errors, the headers of TS 29.500, the three operations, Nnrf_NFManagement with the heart-beat, the client of the UDM, for the refresh of K_AKMA and for the GPSI |
 | `free5gc/aanf/internal/util/problem.go` | `ProblemDetails` |
 | `free5gc/aanf/tools/seed/` | test tool that plays the AUSF, the AF and the OAM, as a TLS client with the certificate of each role |
 | `free5gc/config/aanfcfg.yaml` | example configuration |
@@ -27,7 +27,7 @@ On the free5GC host:
 | `~/free5gc/log/aanf/` | created by `run-aanf.sh` (log, output, pid). With `./run.sh -aanf` the log goes to the `free5gc.log` of the other NFs |
 | `~/free5gc/cert/sba/aanf.pem`, `aanf.key` | made by `make-sba-certs.sh`; the NRF no longer makes certificates |
 
-Dependencies: `free5gc/openapi` v1.2.4 with the patches of `free5gc/patches/openapi/` (Naanf_AKMA, the TLS of the SBI, the checks of the access tokens, `retrieve-key`), `free5gc/util` v1.3.2, `shared/akma`.
+Dependencies: `free5gc/openapi` v1.2.4 with the patches of `free5gc/patches/openapi/` (Naanf_AKMA, the TLS of the SBI with OCSP and CRLs, the checks of the access tokens, `retrieve-key`), `free5gc/util` v1.3.2, `shared/akma`.
 
 ## 1. Configuration
 
@@ -46,6 +46,7 @@ On top of the fields that all free5GC NFs have (`sbi`, `serviceNameList`, `nrfUr
 | `akma.kakmaRefresh` | `0` | Go duration; `0` or absent, the default, turns it off. With a value, a K_AF request for a K_AKMA registered longer ago makes the AAnF ask the UDM for a new primary authentication (section 8) | operator policy, TS 33.535 cl. 6.4.4 |
 | `akma.authorizedAfs[].afId` | `af1.akma.example.FF00000001` | transport form `<FQDN>.<10 hex digits>` | TS 29.522 `AfId` |
 | `akma.authorizedAfs[].nfInstanceIds` | `[2170454b-…]` | at least one: the NF instance IDs of the client certificates of the AF | local policy, section 4; TS 33.501 cl. 13.1.0 |
+| `akma.authorizedAfs[].ueId` | `supi` | the identity of the UE that the AF gets with K_AF: `supi`, the default, or `gpsi` (section 11) | TS 33.535 cl. 6.2.1 steps 3 and 8 |
 | `akma.authorizedNefs[].nfInstanceIds` | `[8e73ad07-…]` | at least one: the NF instance ID of the certificate of the NEF | section 5 |
 | `akma.authorizedNefs[].afIds` | `[af1.akma.example.FF00000001]` | at least one AF_ID in transport form: the external AFs accepted from that NEF | TS 33.535 cl. 6.3 step 3 |
 | `akma.roamingStatusSubscription` | `false` | `true` stops the start: not implemented | TS 33.535 cl. 6.2.1 step 5 |
@@ -59,10 +60,10 @@ TS 29.535 table 5.1.4.1-1: three custom operations, all `POST` on `{apiRoot}/naa
 
 TS 29.535 cl. 4.2.2.2.2; TS 33.535 cl. 6.1 steps 4 and 5. Body `AkmaKeyInfo`; answer 200 with the stored `AkmaKeyInfo`.
 
-- `supi`, `aKId` and `kAkma` are mandatory. Table 5.1.6.2.2-1, NOTE: without the `AKMA_GPSI_Support` feature, *"only the supi attribute shall be present"*. A missing one gives 400 `MANDATORY_IE_MISSING`, with `invalidParams`.
+- `supi`, `aKId` and `kAkma` are mandatory. Table 5.1.6.2.2-1, NOTE: without the `AKMA_GPSI_Support` feature, *"only the supi attribute shall be present"*. With the feature, the AAnF still wants the `supi`: the AUSF has no GPSI, and TS 33.535 cl. 6.1 step 4 registers the SUPI. A missing one gives 400 `MANDATORY_IE_MISSING`, with `invalidParams`.
 - `gpsi` present gives 400 `OPTIONAL_IE_INCORRECT`. The specification gives no cause for an attribute that should not be there; this is the closest one in TS 29.500 table 5.2.7.2-1.
 - An `aKId` that is not in the NAI format of TS 29.522, or a `kAkma` that is not 64 hex digits, gives 400 `MANDATORY_IE_INCORRECT`.
-- `supi` is only checked for being non-empty. The `Supi` pattern of TS 29.571 accepts any non-empty string, and the AAnF does not put the SUPI into the KDF.
+- `supi` is only checked for being non-empty, so a SUPI of any type will do. The `Supi` pattern of TS 29.571 accepts any non-empty string, and the AAnF does not put the SUPI into the KDF.
 
 ### 2.2 `retrieve-applicationkey` — Naanf_AKMA_ApplicationKey_Get and _AnonUser_Get
 
@@ -71,8 +72,9 @@ TS 29.535 cl. 4.2.2.3.2; TS 33.535 cl. 6.2.1 and 6.2.2. Body `AkmaAfKeyRequest`.
 1. format: `afId` and `aKId` present and well formed (400);
 2. step 2, authorization of the AF by local policy (section 4), or of the NEF (section 5): 403 without `cause`;
 3. step 2, K_AKMA present for the A-KID: otherwise 403 `K_AKMA_NOT_PRESENT`;
-4. step 7, K_AF: reused if the context already has a valid one derived from the current K_AKMA; otherwise derived (TS 33.535 A.4) and stored with its expiry;
-5. step 8, answer 200 with `kaf` (64 lowercase hex digits) and `expiry` (RFC 3339, UTC, in seconds). `supi` too, except when `anonInd` is `true` (TS 29.535 table 5.1.4.3.2-2 NOTE 2). `gpsi` is never sent.
+4. steps 3 and 4, the GPSI of the UE, for an AF with `ueId: gpsi` (section 11);
+5. step 7, K_AF: reused if the context already has a valid one derived from the current K_AKMA; otherwise derived (TS 33.535 A.4) and stored with its expiry;
+6. step 8, answer 200 with `kaf` (64 lowercase hex digits) and `expiry` (RFC 3339, UTC, in seconds). `supi` too, except when `anonInd` is `true` (TS 29.535 table 5.1.4.3.2-2 NOTE 2), or `gpsi` in its place for an AF with `ueId: gpsi`.
 
 What the AAnF never answers:
 
@@ -87,7 +89,7 @@ TS 29.535 cl. 4.2.2.4.2; TS 33.535 cl. 6.6.1. Body `CtxRemove` with `supi`, mand
 
 ### 2.4 Features and the A-KID format
 
-TS 29.535 cl. 5.1.8; TS 29.500 cl. 6.6. The AAnF supports neither optional feature (`AKMA_GPSI_Support`, `RoamingRestriction`). When the consumer sends `suppFeat`, the answer has `suppFeat: "0"`, the empty intersection. Without `suppFeat` in the request, the answer has none.
+TS 29.535 cl. 5.1.8; TS 29.500 cl. 6.6. The AAnF supports feature 1, `AKMA_GPSI_Support`, and not feature 2, `RoamingRestriction`. When the consumer sends `suppFeat`, the answer has the intersection, `"1"` or `"0"`. Without `suppFeat` in the request, the answer has none. The profile at the NRF has `supportedFeatures: "1"` in `naanf-akma`.
 
 The A-KID is `rid<RID>.atid<A-TID>@5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org` (TS 33.535 cl. 6.1; TS 29.522 table 5.14.5.4.2-1). No specification fixes how the 256-bit A-TID is written as text. The default is base64 with padding (RFC 4648 cl. 4, 44 characters), by analogy with the GBA B-TID, `base64encode(RAND)` (TS 33.220 cl. 4.5.2). The text of table 5.14.5.4.2-1 says `atid`, and the example in the same table says `akid`. The AAnF writes `atid` and accepts both. `kAkma` and `kaf` are 64 hex digits, as `Kausf` in TS 29.503.
 
@@ -141,7 +143,7 @@ configuration:
 2. When the certificate is of type `NEF` and its NF instance ID is in an `authorizedNefs` entry, with a valid token or with OAuth2 off, the request is taken as coming from the NEF. The `afId` has to be in the `afIds` of that entry; otherwise 403 without `cause`.
 3. In every other case `authorizedAfs` applies (section 4).
 
-Without `authorizedNefs` there is no NEF path. The NEF asks with `Naanf_AKMA_ApplicationKey_Get`, also for an anonymous AF, and gets the SUPI, which it does not pass on (TS 33.535 cl. 6.3 steps 3 and 5).
+Without `authorizedNefs` there is no NEF path. The NEF asks with `Naanf_AKMA_ApplicationKey_Get`, also for an anonymous AF, and gets the SUPI, whatever the `ueId` of the AF_ID: the NEF is the one that translates it into a GPSI for the external AF, and it does not pass it on (TS 33.535 cl. 6.3 steps 3 to 5).
 
 ## 6. Errors
 
@@ -151,29 +153,33 @@ TS 29.535 cl. 5.1.7.1; TS 29.500 table 5.2.7.1-1 and cl. 5.2.7.2. Every error an
 |---|---|---|
 | 400 | invalid JSON or wrong type; mandatory attribute missing or wrong; API version other than `v1` | `INVALID_MSG_FORMAT`, `MANDATORY_IE_MISSING`, `MANDATORY_IE_INCORRECT`, `OPTIONAL_IE_INCORRECT`, `INVALID_API` |
 | 401 | token missing or invalid (section 4) | `ACCESS_TOKEN_CLAIM_MISSING` when a claim is missing |
-| 403 | no K_AKMA; AF or NEF not authorized; token of another producer or client; missing scope | `K_AKMA_NOT_PRESENT`; no cause; `ACCESS_TOKEN_CLAIM_MISMATCH`; no cause, with `insufficient_scope` |
+| 403 | no K_AKMA; AF or NEF not authorized; no GPSI for an AF that has to get one (section 11); token of another producer or client; missing scope | `K_AKMA_NOT_PRESENT`; no cause; no cause; `ACCESS_TOKEN_CLAIM_MISMATCH`; no cause, with `insufficient_scope` |
 | 404 | no context to remove; unknown operation; path outside the API | `AKMA_CONTEXT_NOT_FOUND`; `RESOURCE_URI_STRUCTURE_NOT_FOUND`; no cause |
 | 411 | invalid `Content-Length`, or different from the body received | `INCORRECT_LENGTH` |
 | 413 | body above 16 000 000 octets (TS 29.501 cl. 6.2), declared or not | `MAX_JSON_SIZE_EXCEEDED` |
 | 415 | `Content-Type` other than `application/json` (parameters such as `charset` accepted) | — |
 | 500 | internal failure (panic in a handler, KDF error) | `SYSTEM_FAILURE` |
 | 501 | a method other than `POST`: no resource of the API supports one | — |
+| 502 | the UDM answered 5xx or 429 to the request of the GPSI (TS 29.500 cl. 6.4.2.1) | `INBOUND_SERVER_ERROR` |
+| 504 | the UDM did not answer the request of the GPSI | `TIMED_OUT_REQUEST` |
 
-Not emitted: **429** and **503**, which need overload control (TS 29.500 cl. 6.4); **502** (`INBOUND_SERVER_ERROR`), since the AAnF calls no other server to answer a request. A trailing slash in the path gives 404, without redirection. TS 29.500 only defines `INCORRECT_LENGTH` for *"incorrect value of a Content-length header field"*; the AAnF also uses it when the value does not match the body. A missing `Content-Length` is accepted: HTTP/2 delimits the body by frames.
+Not emitted: **429** and **503**, which need overload control (TS 29.500 cl. 6.4). A trailing slash in the path gives 404, without redirection. TS 29.500 only defines `INCORRECT_LENGTH` for *"incorrect value of a Content-length header field"*; the AAnF also uses it when the value does not match the body. A missing `Content-Length` is accepted: HTTP/2 delimits the body by frames.
 
 ## 7. Logs
 
-No key is logged, at any level. SUPI, A-KID and AF_ID are logged at `info`, under the `AKMA` category, as free5GC already logs the SUPI. `TestNoKeyInLogs` runs at `trace` level and looks for K_AKMA and K_AF, in hex and in base64, in the log.
+No key is logged, at any level. SUPI, GPSI, A-KID and AF_ID are logged at `info`, under the `AKMA` category, as free5GC already logs the SUPI. `TestNoKeyInLogs` runs at `trace` level and looks for K_AKMA and K_AF, in hex and in base64, in the log.
 
 | Level | Message |
 |---|---|
-| info | at start: `Routing Indicators [...]; K_AF lifetime ...; AF_IDs authorized by local policy: [...]`, and `AF_IDs accepted from a NEF: [...]` |
+| info | at start: `Routing Indicators [...]; K_AF lifetime ...; AF_IDs authorized by local policy: [...]`, `AF_IDs accepted from a NEF: [...]` and `AF_IDs given the GPSI of the UE, with AKMA_GPSI_Support: [...]` |
 | info | `AKMA context of <SUPI> registered, A-KID <A-KID>`, with `(previous context replaced)` on re-authentication |
 | info | `K_AF of <SUPI> provided to AF_ID <AF_ID> for A-KID <A-KID>, expires <time>`, with `, through the NEF at <address>` when relayed |
 | info | `K_AKMA not present for A-KID <A-KID>, requested by AF_ID <AF_ID>` |
 | info | `AKMA context of <SUPI> removed`, or `... to remove not found` |
 | warn | `NF <NF instance ID> at <address> not authorized for AF_ID <AF_ID>`, `NEF <NF instance ID> at <address> not authorized for AF_ID <AF_ID>` |
-| info | `K_AF … provided …` ends with `, without the SUPI` when the answer has none (anonymous access, or a token without `supi-access`) |
+| info | `K_AF … provided …` ends with `, without the SUPI` when the answer has none (anonymous access, or a token without `supi-access`), or with `, with the GPSI <GPSI>` |
+| info | `UDM for the GPSI (Nudm_SDM): <URI> (discovered at the NRF)`; `GPSI of <SUPI> for AF_ID <AF_ID> obtained from the UDM: <GPSI>` |
+| warn | `AF_ID <AF_ID> gets the GPSI by local policy and did not negotiate AKMA_GPSI_Support: request for A-KID <A-KID> refused`; `No GPSI of <SUPI> for AF_ID <AF_ID>, which gets the GPSI by local policy: <reason>: request refused` |
 | info | each request on an `SBI` line: `POST /naanf-akma/v1/<operation>, User-Agent <value>, 3gpp-Sbi-NF-Peer-Info <value>` |
 | info, warn | `Heart-beat sent to the NRF, next in <interval>`; `Heart-beat: the NRF does not have the profile (404); registering again`; `Heart-beat failed: <error>` |
 | info | with `kakmaRefresh`: `K_AKMA refresh requested from the UDM when a K_AF is asked for a K_AKMA older than <duration> (TS 33.535 cl. 6.4.4)` at start; `K_AKMA of <SUPI> registered <age> ago: refresh requested from the UDM (TS 33.535 cl. 6.4.4)`; `UDM for Nudm_UECM_AuthTrigger: <URI> (discovered at the NRF)`; `Refresh of K_AKMA of <SUPI> accepted by the UDM: new primary authentication requested` |
@@ -197,7 +203,7 @@ It prints `accepted (204)`, or `UDM answered <status> (<cause>; <detail>)`. With
 
 ## 9. Limitations
 
-- No roaming status subscription; no GPSI.
+- No roaming status subscription.
 - Contexts in memory, lost on restart; one AAnF only.
 - Needs the patched NRF. Without `nrf/0001` and `nrf/0002`, the profile has no `aanfInfoList` and the AAnF cannot be discovered; without `nrf/0003`, tokens come without `aud`; without `nrf/0005`, they are not `ES256` and carry no scopes per operation, and the AAnF refuses them.
 - The policies list NF instance IDs: a new certificate of an AF with another NF instance ID needs its entries changed.
@@ -210,3 +216,32 @@ It prints `accepted (204)`, or `UDM answered <status> (<cause>; <detail>)`. With
 
 - every answer of the AAnF, errors included, carries `Server: AANF-<nfInstanceId>` and `3gpp-Sbi-NF-Peer-Info: srcinst=<AAnF>; dstinst=<consumer>`, with the consumer taken from its client certificate or, without TLS, from the `srcinst` of the request;
 - every request of the AAnF, to the NRF and to the UDM, carries `User-Agent: AANF-<nfInstanceId>` and `3gpp-Sbi-NF-Peer-Info`.
+
+## 11. The GPSI of the UE
+
+TS 33.535 cl. 6.2.1 step 8: *"Whether to send SUPI or GPSI is determined by AAnF based on the local policy."* With `ueId: gpsi` in its entry of `akma.authorizedAfs`, an AF inside the operator network gets the GPSI and never the SUPI:
+
+```yaml
+configuration:
+  akma:
+    authorizedAfs:
+      - afId: af7.akma.example.FF00000001
+        nfInstanceIds:
+          - 2170454b-4cfa-406a-a77c-2137042b54b4
+        ueId: gpsi
+```
+
+**Feature.** The AF has to support `AKMA_GPSI_Support` (TS 29.535 table 5.1.8-1) and say so in `suppFeat`: an attribute of a feature may only go to who supports it (TS 29.500 cl. 6.6.2).
+
+**Request to the UDM** (step 3). At each K_AF request of that AF, the AAnF sends `GET {apiRoot}/nudm-sdm/v2/{supi}/id-translation-result?af-id=<AF_ID>` (TS 29.503 cl. 5.2.2.2.10) to a UDM it discovers at the NRF, and reuses the search during its validity period. The UDM answers with the GPSI of that AF, when the subscriber has one, or with the first of the subscriber. It needs `udm/0005`, `udr/0003` and `openapi/0010` ([free5gc-fixes.md](free5gc-fixes.md), F10 and F33). `free5gc/scripts/provision-gpsi.sh` stores the GPSIs ([install.md](install.md#95-a-gpsi-in-place-of-the-supi)).
+
+**Without a GPSI**, neither TS 33.535 nor TS 29.535 says what to do (item AT of [3gpp-recommendations.md](3gpp-recommendations.md)). The SUPI would go against the policy, so the AAnF refuses the request:
+
+| What happened | Answer |
+|---|---|
+| no `AKMA_GPSI_Support` in the request; no valid GPSI at the UDM; the AF outside the `allowedAfIds` of the subscriber | 403 without `cause` |
+| the UDM answered 5xx or 429 | 502 `INBOUND_SERVER_ERROR` |
+| the UDM did not answer | 504 `TIMED_OUT_REQUEST` |
+| any other 4xx of the UDM, no UDM at the NRF, no token | 500 `SYSTEM_FAILURE` |
+
+An anonymous request gets neither the SUPI nor the GPSI, and the UDM is not asked. The GPSI stays in the AKMA context with the K_AF of that AF, and `remove-context` deletes it.

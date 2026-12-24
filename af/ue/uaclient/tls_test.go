@@ -2,45 +2,36 @@ package uaclient
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
-	"math/big"
+	"io"
+	"log"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/florianoneto07/akma-free5gc/af/akmatls"
+	"github.com/florianoneto07/akma-free5gc/af/internal/pkitest"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/kdf"
+	"github.com/free5gc/openapi/sbitls"
 )
 
-// tlsAF serves af over TLS with a certificate of af1.akma.example; it
-// returns the address and a pool that trusts the certificate.
+// tlsAF serves af over TLS with a certificate of af1.akma.example and its
+// OCSP response; it returns the address and a pool that trusts the
+// certificate.
 func tlsAF(t *testing.T, af *fakeAF) (string, *x509.CertPool) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "af1.akma.example"},
-		DNSNames: []string{"af1.akma.example"}, NotBefore: time.Now().Add(-time.Hour),
-		NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true, IsCA: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, _ := x509.ParseCertificate(der)
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
+	ca := pkitest.New(t)
+	stapler := sbitls.NewStapler(ca.Issue("af1.akma.example"), ca.Cert, nil)
+	t.Cleanup(stapler.Close)
+	return serveK2(t, af, akmatls.ServerConfig(stapler)), ca.Pool
+}
+
+// serveK2 serves af over TLS with cfg, and returns the address.
+func serveK2(t *testing.T, af *fakeAF, cfg *tls.Config) string {
+	t.Helper()
 	if af.realm == "" {
 		af.realm = "3GPP-bootstrapping-akma@af1.akma.example"
 	}
@@ -48,10 +39,11 @@ func tlsAF(t *testing.T, af *fakeAF) (string, *x509.CertPool) {
 		af.qop = "auth"
 	}
 	ts := httptest.NewUnstartedServer(af)
-	ts.TLS = akmatls.ServerConfig(tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key})
-	ts.StartTLS()
+	ts.Listener = tls.NewListener(ts.Listener, cfg)
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.Start()
 	t.Cleanup(ts.Close)
-	return ts.Listener.Addr().String(), pool
+	return ts.Listener.Addr().String()
 }
 
 // TS 24.109 K.2: the K_AF is the one of 01 00 01 and the cipher suite of

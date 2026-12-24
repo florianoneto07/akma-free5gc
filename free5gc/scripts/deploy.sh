@@ -4,14 +4,15 @@
 #
 # Usage: free5gc/scripts/deploy.sh [user@host] [--force-config]
 #   user@host       free5GC host; FREE5GC_HOST when absent
-#   --force-config  replace an existing ~/free5gc/config/aanfcfg.yaml (its
-#                   differences are shown first)
+#   --force-config  replace an existing ~/free5gc/config/aanfcfg.yaml or
+#                   crlcfg.yaml (their differences are shown first)
 #
 # Files written on the host:
 #   ~/free5gc/bin/aanf                 AAnF binary (replaced on each deploy)
 #   ~/free5gc/config/aanfcfg.yaml      AAnF configuration (kept if present)
 #   ~/free5gc/bin/crl                  service of the CRL (replaced on each deploy)
-#   ~/free5gc/config/crlcfg.yaml       its configuration (kept if present)
+#   ~/free5gc/config/crlcfg.yaml       its configuration (kept if present, unless
+#                                      --force-config)
 #   ~/akma-tools/seed                  test tool (outside the free5GC tree)
 set -euo pipefail
 
@@ -51,7 +52,14 @@ scp "${ssh_opts[@]}" -q "$here/build/bin/seed" "$target:akma-tools/seed"
 echo "copied bin/aanf, bin/crl and akma-tools/seed to $target"
 
 if ssh "${ssh_opts[@]}" "$target" 'test -f ~/free5gc/config/crlcfg.yaml'; then
-    echo "config/crlcfg.yaml on $target kept"
+    if ssh "${ssh_opts[@]}" "$target" 'cat ~/free5gc/config/crlcfg.yaml' | diff -u - "$here/config/crlcfg.yaml"; then
+        echo "config/crlcfg.yaml on $target is up to date"
+    elif [ "$force_config" = yes ]; then
+        scp "${ssh_opts[@]}" -q "$here/config/crlcfg.yaml" "$target:free5gc/config/crlcfg.yaml"
+        echo "config/crlcfg.yaml replaced on $target"
+    else
+        echo "config/crlcfg.yaml on $target differs (above); kept. Use --force-config to replace it."
+    fi
 else
     scp "${ssh_opts[@]}" -q "$here/config/crlcfg.yaml" "$target:free5gc/config/crlcfg.yaml"
     echo "copied config/crlcfg.yaml to $target"

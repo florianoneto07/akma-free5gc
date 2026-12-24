@@ -32,6 +32,7 @@ configuration:
     authorizedAfs:
       - afId: %AFID%
         nfInstanceIds: [%AF%]
+        ueId: %UEID%
     authorizedNefs:
       - nfInstanceIds: [%NEF%]
         afIds: [%NEFAFIDS%]
@@ -55,6 +56,7 @@ func writeConfig(t *testing.T, p params) string {
 		"AF":        "2170454b-4cfa-406a-a77c-2137042b54b4",
 		"NEF":       "8e73ad07-906c-4952-93ac-cd32bbb076ed",
 		"NEFAFIDS":  "af1.akma.example.FF00000001",
+		"UEID":      "supi",
 	}
 	s := baseConfig
 	for k, v := range defaults {
@@ -132,6 +134,8 @@ func TestInvalidConfigs(t *testing.T) {
 		// F29: the range of the NRF of free5GC.
 		"heartBeatTimer above 3600": {"HEARTBEAT": "3601"},
 		"heartBeatTimer negative":   {"HEARTBEAT": "-1"},
+		// TS 33.535 cl. 6.2.1 step 8: the SUPI or the GPSI.
+		"ueId neither supi nor gpsi": {"UEID": "msisdn"},
 	}
 	for name, p := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -152,9 +156,19 @@ func TestSampleConfig(t *testing.T) {
 	if c.NfInstanceId != "b6f417f0-06fa-4c38-b291-33066f5a5fe7" {
 		t.Errorf("nfInstanceId = %s", c.NfInstanceId)
 	}
-	if strings.Join(c.RoutingIndicators, ",") != "0000" || len(c.Akma.AuthorizedAfs) != 10 ||
-		len(c.Akma.AuthorizedNefs) != 1 || len(c.Akma.AuthorizedNefs[0].AfIds) != 10 || c.Sbi.Port != 8010 {
+	if strings.Join(c.RoutingIndicators, ",") != "0000" || len(c.Akma.AuthorizedAfs) != 11 ||
+		len(c.Akma.AuthorizedNefs) != 1 || len(c.Akma.AuthorizedNefs[0].AfIds) != 11 || c.Sbi.Port != 8010 {
 		t.Errorf("configuration = %+v", c)
+	}
+	// Only the test AF_ID of the GPSI inside the operator network has ueId gpsi.
+	var gpsi []string
+	for _, af := range c.Akma.AuthorizedAfs {
+		if af.UeId == UeIdGpsi {
+			gpsi = append(gpsi, af.AfId)
+		}
+	}
+	if strings.Join(gpsi, ",") != "af7.akma.example.FF00000001" {
+		t.Errorf("AF_IDs with ueId gpsi = %v", gpsi)
 	}
 }
 
@@ -179,5 +193,16 @@ func TestKakmaRefresh(t *testing.T) {
 		if err := a.validate(); (err == nil) != c.ok {
 			t.Errorf("validate with kakmaRefresh %q: %v", c.value, err)
 		}
+	}
+}
+
+// ueId: gpsi, the GPSI to the AF (TS 33.535 cl. 6.2.1 steps 3 and 8).
+func TestUeIdGpsi(t *testing.T) {
+	cfg, err := ReadConfig(writeConfig(t, params{"UEID": "gpsi"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Configuration.Akma.AuthorizedAfs[0].UeId; got != UeIdGpsi {
+		t.Errorf("ueId = %q", got)
 	}
 }

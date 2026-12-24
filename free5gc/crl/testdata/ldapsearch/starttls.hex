@@ -1,0 +1,4 @@
+# The LDAPMessages of OpenLDAP 2.6.10, recorded once, one per line:
+# ldapsearch -x -ZZ -H ldap://127.0.0.1:18389 -s base -b 'CN=SBA test CA,O=5gc.mnc093.mcc208.3gppnetwork.org,C=FR'
+301d02010177188016312e332e362e312e342e312e313436362e3230303337
+30050201024200

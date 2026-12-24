@@ -1,0 +1,1943 @@
+diff -ruN a/capif/AEFSecurity/api_revoke_authorization_request.go b/capif/AEFSecurity/api_revoke_authorization_request.go
+--- a/capif/AEFSecurity/api_revoke_authorization_request.go
++++ b/capif/AEFSecurity/api_revoke_authorization_request.go
+@@ -0,0 +1,60 @@
++/*
++ * AEF_Security_API
++ *
++ * API for AEF security management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package AEFSecurity
++
++import (
++	"context"
++	"net/http"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++type RevokeAuthorizationRequestApiService service
++
++type RevokeAuthServAPIsResponse struct {
++	RevokeAuthorizationRsp models.CapifRevokeAuthorizationRsp
++}
++
++/*
++RevokeAuthServAPIs asks an API exposing function to revoke the authorization
++of an API invoker for service APIs (Revoke_Authorization):
++POST {apiRoot}/aef-security/v1/revoke-authorization (TS 29.222 clauses 6.2.2.3
++and 9.1.2A.3).
++
++@return RevokeAuthServAPIsResponse
++*/
++func (a *RevokeAuthorizationRequestApiService) RevokeAuthServAPIs(
++	ctx context.Context, request *models.CapifRevokeAuthorizationReq,
++) (*RevokeAuthServAPIsResponse, error) {
++	var localVarReturnValue RevokeAuthServAPIsResponse
++
++	if request == nil {
++		return nil, openapi.ReportError("the revoke authorization request is required and must be specified")
++	}
++	body, resp, err := do(ctx, a.client.cfg, http.MethodPost, "/revoke-authorization", request, nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 200 {
++		err = openapi.Deserialize(&localVarReturnValue.RevokeAuthorizationRsp, body, resp.Header.Get("Content-Type"))
++		if err != nil {
++			return nil, err
++		}
++		return &localVarReturnValue, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in RevokeAuthServAPIs", resp.StatusCode)
++}
+diff -ruN a/capif/AEFSecurity/client.go b/capif/AEFSecurity/client.go
+--- a/capif/AEFSecurity/client.go
++++ b/capif/AEFSecurity/client.go
+@@ -19,6 +19,7 @@
+ 
+ 	// API Services
+ 	CheckAuthenticationRequestApi *CheckAuthenticationRequestApiService
++	RevokeAuthorizationRequestApi *RevokeAuthorizationRequestApiService
+ }
+ 
+ type service struct {
+@@ -33,6 +34,7 @@
+ 
+ 	// API Services
+ 	c.CheckAuthenticationRequestApi = (*CheckAuthenticationRequestApiService)(&c.common)
++	c.RevokeAuthorizationRequestApi = (*RevokeAuthorizationRequestApiService)(&c.common)
+ 
+ 	return c
+ }
+diff -ruN a/capif/Auditing/api_all_service_api_invocation_logs.go b/capif/Auditing/api_all_service_api_invocation_logs.go
+--- a/capif/Auditing/api_all_service_api_invocation_logs.go
++++ b/capif/Auditing/api_all_service_api_invocation_logs.go
+@@ -0,0 +1,125 @@
++/*
++ * CAPIF_Auditing_API
++ *
++ * API for auditing.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Auditing
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/url"
++	"time"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++type AllServiceAPIInvocationLogsApiService service
++
++// GetAPIInvLogsRequest holds the query parameters of table 8.8.2.2.3.1-1;
++// net-slice-info, of the SliceBasedAPIExposure feature, is not modelled.
++type GetAPIInvLogsRequest struct {
++	AefId             *string
++	ApiInvokerId      *string
++	TimeRangeStart    *time.Time
++	TimeRangeEnd      *time.Time
++	ApiId             *string
++	ApiName           *string
++	ApiVersion        *string
++	Protocol          *models.CapifProtocol
++	Operation         *models.CapifOperation
++	Result            *string
++	ResourceName      *string
++	SrcInterface      *models.CapifInterfaceDescription
++	DestInterface     *models.CapifInterfaceDescription
++	SupportedFeatures *string
++}
++
++type GetAPIInvLogsResponse struct {
++	InvocationLogsRetrieveRes models.CapifInvocationLogsRetrieveRes
++}
++
++func (r *GetAPIInvLogsRequest) query() (url.Values, error) {
++	q := url.Values{}
++	add := func(name string, v *string) {
++		if v != nil {
++			q.Add(name, *v)
++		}
++	}
++	add("aef-id", r.AefId)
++	add("api-invoker-id", r.ApiInvokerId)
++	if r.TimeRangeStart != nil {
++		q.Add("time-range-start", r.TimeRangeStart.Format(time.RFC3339Nano))
++	}
++	if r.TimeRangeEnd != nil {
++		q.Add("time-range-end", r.TimeRangeEnd.Format(time.RFC3339Nano))
++	}
++	add("api-id", r.ApiId)
++	add("api-name", r.ApiName)
++	add("api-version", r.ApiVersion)
++	if r.Protocol != nil {
++		q.Add("protocol", string(*r.Protocol))
++	}
++	if r.Operation != nil {
++		q.Add("operation", string(*r.Operation))
++	}
++	add("result", r.Result)
++	add("resource-name", r.ResourceName)
++	// The interfaces are JSON in the query (content application/json).
++	for name, ifc := range map[string]*models.CapifInterfaceDescription{
++		"src-interface": r.SrcInterface, "dest-interface": r.DestInterface,
++	} {
++		if ifc == nil {
++			continue
++		}
++		b, err := json.Marshal(ifc)
++		if err != nil {
++			return nil, err
++		}
++		q.Add(name, string(b))
++	}
++	add("supported-features", r.SupportedFeatures)
++	return q, nil
++}
++
++/*
++GetAPIInvLogs queries the logs of service API invocations
++(Query_API_Invocation_Log): GET {apiRoot}/logs/v1/apiInvocationLogs (TS 29.222
++clauses 5.9.2.2 and 8.8.2.2.3.1).
++
++@return GetAPIInvLogsResponse
++*/
++func (a *AllServiceAPIInvocationLogsApiService) GetAPIInvLogs(
++	ctx context.Context, request *GetAPIInvLogsRequest,
++) (*GetAPIInvLogsResponse, error) {
++	var localVarReturnValue GetAPIInvLogsResponse
++
++	query, err := request.query()
++	if err != nil {
++		return nil, err
++	}
++	body, resp, err := do(ctx, a.client.cfg, http.MethodGet, "/apiInvocationLogs", nil, query)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 200 {
++		err = openapi.Deserialize(&localVarReturnValue.InvocationLogsRetrieveRes, body, resp.Header.Get("Content-Type"))
++		if err != nil {
++			return nil, err
++		}
++		return &localVarReturnValue, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in GetAPIInvLogs", resp.StatusCode)
++}
+diff -ruN a/capif/Auditing/api_common.go b/capif/Auditing/api_common.go
+--- a/capif/Auditing/api_common.go
++++ b/capif/Auditing/api_common.go
+@@ -0,0 +1,99 @@
++/*
++ * CAPIF_Auditing_API
++ *
++ * API for auditing.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Auditing
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/url"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++// OperationError carries the error representation of a CAPIF operation: a
++// ProblemDetails for the error status codes of TS 29.122 table 5.2.6-1
++// (TS 29.222 clause 7.7), or the Location header of a 307/308 redirection
++// (TS 29.122 clause 5.2.10).
++type OperationError struct {
++	Location       string
++	ProblemDetails models.ProblemDetails
++}
++
++// mandatoryErrorCodes are the error status codes of TS 29.122 table 5.2.6-1,
++// plus 414 of the GET methods of TS 29.222.
++var mandatoryErrorCodes = map[int]bool{
++	400: true, 401: true, 403: true, 404: true, 406: true, 411: true, 413: true,
++	414: true, 415: true, 429: true, 500: true, 503: true,
++}
++
++// do sends a request with an optional JSON body and returns the raw response.
++func do(ctx context.Context, cfg *Configuration, method, path string, body interface{},
++	query url.Values,
++) ([]byte, *http.Response, error) {
++	localVarHeaderParams := map[string]string{
++		"Accept": "application/json, application/problem+json",
++	}
++	if body != nil {
++		localVarHeaderParams["Content-Type"] = "application/json"
++	}
++	if query == nil {
++		query = url.Values{}
++	}
++
++	r, err := openapi.PrepareRequest(ctx, cfg, cfg.BasePath()+path, method, body,
++		localVarHeaderParams, query, url.Values{}, "", "", nil)
++	if err != nil {
++		return nil, nil, err
++	}
++	return send(cfg, r)
++}
++
++func send(cfg *Configuration, r *http.Request) ([]byte, *http.Response, error) {
++	localVarHTTPResponse, err := openapi.CallAPI(cfg, r)
++	if err != nil || localVarHTTPResponse == nil {
++		return nil, nil, err
++	}
++
++	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err = localVarHTTPResponse.Body.Close(); err != nil {
++		return nil, nil, err
++	}
++	return localVarBody, localVarHTTPResponse, nil
++}
++
++// decodeError builds the GenericOpenAPIError for a non-successful status, or
++// returns false if the status is not declared for the operation.
++func decodeError(body []byte, resp *http.Response) (error, bool) {
++	apiError := openapi.GenericOpenAPIError{
++		RawBody:     body,
++		ErrorStatus: resp.StatusCode,
++	}
++	var v OperationError
++	switch {
++	case resp.StatusCode == 307 || resp.StatusCode == 308:
++		v.Location = resp.Header.Get("Location")
++	case mandatoryErrorCodes[resp.StatusCode]:
++		if len(body) > 0 {
++			// A body that is not a ProblemDetails is kept only in RawBody.
++			_ = openapi.Deserialize(&v.ProblemDetails, body, resp.Header.Get("Content-Type"))
++		}
++	default:
++		return nil, false
++	}
++	apiError.ErrorModel = v
++	return apiError, true
++}
+diff -ruN a/capif/Auditing/client.go b/capif/Auditing/client.go
+--- a/capif/Auditing/client.go
++++ b/capif/Auditing/client.go
+@@ -0,0 +1,38 @@
++/*
++ * CAPIF_Auditing_API
++ *
++ * API for auditing.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Auditing
++
++// APIClient manages communication with the Auditing API v1.4.0.
++// In most cases there should be only one, shared, APIClient.
++type APIClient struct {
++	cfg    *Configuration
++	common service // Reuse a single struct instead of allocating one for each service on the heap.
++
++	// API Services
++	AllServiceAPIInvocationLogsApi *AllServiceAPIInvocationLogsApiService
++}
++
++type service struct {
++	client *APIClient
++}
++
++// NewAPIClient creates a new API client.
++func NewAPIClient(cfg *Configuration) *APIClient {
++	c := &APIClient{}
++	c.cfg = cfg
++	c.common.client = c
++
++	// API Services
++	c.AllServiceAPIInvocationLogsApi = (*AllServiceAPIInvocationLogsApiService)(&c.common)
++
++	return c
++}
+diff -ruN a/capif/Auditing/configuration.go b/capif/Auditing/configuration.go
+--- a/capif/Auditing/configuration.go
++++ b/capif/Auditing/configuration.go
+@@ -0,0 +1,93 @@
++/*
++ * CAPIF_Auditing_API
++ *
++ * API for auditing.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Auditing
++
++import (
++	"net/http"
++	"strings"
++
++	"github.com/free5gc/openapi"
++)
++
++type Configuration struct {
++	url           string
++	basePath      string
++	host          string
++	defaultHeader map[string]string
++	userAgent     string
++	httpClient    *http.Client
++	MetricsHook   openapi.RequestMetricsHook
++}
++
++func NewConfiguration() *Configuration {
++	cfg := &Configuration{
++		basePath:      "https://example.com/logs/v1",
++		url:           "{apiRoot}/logs/v1",
++		defaultHeader: make(map[string]string),
++		userAgent:     "OpenAPI-Generator/1.0.0/go",
++		MetricsHook:   nil, // no-op unless the caller sets it
++	}
++	return cfg
++}
++
++func (c *Configuration) SetBasePath(apiRoot string) {
++	url := c.url
++
++	// Replace apiRoot
++	url = strings.Replace(url, "{"+"apiRoot"+"}", apiRoot, -1)
++
++	c.basePath = url
++}
++
++func (c *Configuration) BasePath() string {
++	return c.basePath
++}
++
++func (c *Configuration) Host() string {
++	return c.host
++}
++
++func (c *Configuration) SetHost(host string) {
++	c.host = host
++}
++
++func (c *Configuration) UserAgent() string {
++	return c.userAgent
++}
++
++func (c *Configuration) SetUserAgent(userAgent string) {
++	c.userAgent = userAgent
++}
++
++func (c *Configuration) DefaultHeader() map[string]string {
++	return c.defaultHeader
++}
++
++func (c *Configuration) AddDefaultHeader(key string, value string) {
++	c.defaultHeader[key] = value
++}
++
++func (c *Configuration) HTTPClient() *http.Client {
++	return c.httpClient
++}
++
++func (c *Configuration) SetHTTPClient(client *http.Client) {
++	c.httpClient = client
++}
++
++func (c *Configuration) Metrics() openapi.RequestMetricsHook {
++	return c.MetricsHook
++}
++
++func (c *Configuration) SetMetrics(h openapi.RequestMetricsHook) {
++	c.MetricsHook = h
++}
+diff -ruN a/capif/Events/api_capif_events_subscriptions_collection.go b/capif/Events/api_capif_events_subscriptions_collection.go
+--- a/capif/Events/api_capif_events_subscriptions_collection.go
++++ b/capif/Events/api_capif_events_subscriptions_collection.go
+@@ -0,0 +1,79 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Events
++
++import (
++	"context"
++	"net/http"
++	"net/url"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++type CAPIFEventsSubscriptionsCollectionApiService service
++
++// CreateEventSubscRequest
++type CreateEventSubscRequest struct {
++	SubscriberId      *string
++	EventSubscription *models.CapifEventSubscription
++}
++
++func (r *CreateEventSubscRequest) SetSubscriberId(SubscriberId string) {
++	r.SubscriberId = &SubscriberId
++}
++
++func (r *CreateEventSubscRequest) SetEventSubscription(EventSubscription models.CapifEventSubscription) {
++	r.EventSubscription = &EventSubscription
++}
++
++type CreateEventSubscResponse struct {
++	// URI of the "Individual CAPIF Events Subscription" resource.
++	Location          string
++	EventSubscription models.CapifEventSubscription
++}
++
++/*
++CreateEventSubsc subscribes to CAPIF events (Subscribe_Event):
++POST {apiRoot}/capif-events/v1/{subscriberId}/subscriptions (TS 29.222
++clauses 5.4.2.2 and 8.3.2.2.3.1).
++
++@return CreateEventSubscResponse
++*/
++func (a *CAPIFEventsSubscriptionsCollectionApiService) CreateEventSubsc(
++	ctx context.Context, request *CreateEventSubscRequest,
++) (*CreateEventSubscResponse, error) {
++	var localVarReturnValue CreateEventSubscResponse
++
++	if request.SubscriberId == nil {
++		return nil, openapi.ReportError("subscriberId is required and must be specified")
++	}
++	body, resp, err := do(ctx, a.client.cfg, http.MethodPost,
++		"/"+url.PathEscape(*request.SubscriberId)+"/subscriptions", request.EventSubscription,
++		"application/json", nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 201 {
++		err = openapi.Deserialize(&localVarReturnValue.EventSubscription, body, resp.Header.Get("Content-Type"))
++		if err != nil {
++			return nil, err
++		}
++		localVarReturnValue.Location = resp.Header.Get("Location")
++		return &localVarReturnValue, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in CreateEventSubsc", resp.StatusCode)
++}
+diff -ruN a/capif/Events/api_common.go b/capif/Events/api_common.go
+--- a/capif/Events/api_common.go
++++ b/capif/Events/api_common.go
+@@ -0,0 +1,100 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Events
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/url"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++// OperationError carries the error representation of a CAPIF operation: a
++// ProblemDetails for the error status codes of TS 29.122 table 5.2.6-1
++// (TS 29.222 clause 7.7), or the Location header of a 307/308 redirection
++// (TS 29.122 clause 5.2.10).
++type OperationError struct {
++	Location       string
++	ProblemDetails models.ProblemDetails
++}
++
++// mandatoryErrorCodes are the error status codes of TS 29.122 table 5.2.6-1,
++// plus 414 of the GET methods of TS 29.222.
++var mandatoryErrorCodes = map[int]bool{
++	400: true, 401: true, 403: true, 404: true, 406: true, 411: true, 413: true,
++	414: true, 415: true, 429: true, 500: true, 503: true,
++}
++
++// do sends a request with an optional body of the JSON media type mediaType
++// and returns the raw response.
++func do(ctx context.Context, cfg *Configuration, method, path string, body interface{},
++	mediaType string, query url.Values,
++) ([]byte, *http.Response, error) {
++	localVarHeaderParams := map[string]string{
++		"Accept": "application/json, application/problem+json",
++	}
++	if body != nil {
++		localVarHeaderParams["Content-Type"] = mediaType
++	}
++	if query == nil {
++		query = url.Values{}
++	}
++
++	r, err := openapi.PrepareRequest(ctx, cfg, cfg.BasePath()+path, method, body,
++		localVarHeaderParams, query, url.Values{}, "", "", nil)
++	if err != nil {
++		return nil, nil, err
++	}
++	return send(cfg, r)
++}
++
++func send(cfg *Configuration, r *http.Request) ([]byte, *http.Response, error) {
++	localVarHTTPResponse, err := openapi.CallAPI(cfg, r)
++	if err != nil || localVarHTTPResponse == nil {
++		return nil, nil, err
++	}
++
++	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err = localVarHTTPResponse.Body.Close(); err != nil {
++		return nil, nil, err
++	}
++	return localVarBody, localVarHTTPResponse, nil
++}
++
++// decodeError builds the GenericOpenAPIError for a non-successful status, or
++// returns false if the status is not declared for the operation.
++func decodeError(body []byte, resp *http.Response) (error, bool) {
++	apiError := openapi.GenericOpenAPIError{
++		RawBody:     body,
++		ErrorStatus: resp.StatusCode,
++	}
++	var v OperationError
++	switch {
++	case resp.StatusCode == 307 || resp.StatusCode == 308:
++		v.Location = resp.Header.Get("Location")
++	case mandatoryErrorCodes[resp.StatusCode]:
++		if len(body) > 0 {
++			// A body that is not a ProblemDetails is kept only in RawBody.
++			_ = openapi.Deserialize(&v.ProblemDetails, body, resp.Header.Get("Content-Type"))
++		}
++	default:
++		return nil, false
++	}
++	apiError.ErrorModel = v
++	return apiError, true
++}
+diff -ruN a/capif/Events/api_individual_capif_events_subscription_document.go b/capif/Events/api_individual_capif_events_subscription_document.go
+--- a/capif/Events/api_individual_capif_events_subscription_document.go
++++ b/capif/Events/api_individual_capif_events_subscription_document.go
+@@ -0,0 +1,141 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Events
++
++import (
++	"context"
++	"net/http"
++	"net/url"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++type IndividualCAPIFEventsSubscriptionDocumentApiService service
++
++// IndEventSubscRequest identifies an "Individual CAPIF Events Subscription"
++// resource; the body of a PUT or a PATCH goes with it.
++type IndEventSubscRequest struct {
++	SubscriberId   *string
++	SubscriptionId *string
++}
++
++func (r *IndEventSubscRequest) SetSubscriberId(SubscriberId string) {
++	r.SubscriberId = &SubscriberId
++}
++
++func (r *IndEventSubscRequest) SetSubscriptionId(SubscriptionId string) {
++	r.SubscriptionId = &SubscriptionId
++}
++
++func (r *IndEventSubscRequest) path() (string, error) {
++	if r.SubscriberId == nil || r.SubscriptionId == nil {
++		return "", openapi.ReportError("subscriberId and subscriptionId are required and must be specified")
++	}
++	return "/" + url.PathEscape(*r.SubscriberId) + "/subscriptions/" + url.PathEscape(*r.SubscriptionId), nil
++}
++
++// IndEventSubscResponse is the answer to a PUT or a PATCH: the updated
++// subscription with 200, nothing with 204.
++type IndEventSubscResponse struct {
++	// NoContent is true for 204.
++	NoContent         bool
++	EventSubscription models.CapifEventSubscription
++}
++
++func (a *IndividualCAPIFEventsSubscriptionDocumentApiService) update(ctx context.Context,
++	request *IndEventSubscRequest, method string, body interface{}, mediaType, operation string,
++) (*IndEventSubscResponse, error) {
++	var localVarReturnValue IndEventSubscResponse
++
++	path, err := request.path()
++	if err != nil {
++		return nil, err
++	}
++	respBody, resp, err := do(ctx, a.client.cfg, method, path, body, mediaType, nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	switch resp.StatusCode {
++	case 200:
++		err = openapi.Deserialize(&localVarReturnValue.EventSubscription, respBody, resp.Header.Get("Content-Type"))
++		if err != nil {
++			return nil, err
++		}
++		return &localVarReturnValue, nil
++	case 204:
++		localVarReturnValue.NoContent = true
++		return &localVarReturnValue, nil
++	}
++	if apiError, ok := decodeError(respBody, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in %s", resp.StatusCode, operation)
++}
++
++/*
++UpdateIndEventSubsc replaces a subscription to CAPIF events
++(Update_Event_Subscription): PUT {apiRoot}/capif-events/v1/{subscriberId}/
++subscriptions/{subscriptionId} (TS 29.222 clauses 5.4.2.5 and 8.3.2.3.3.2).
++
++@return IndEventSubscResponse
++*/
++func (a *IndividualCAPIFEventsSubscriptionDocumentApiService) UpdateIndEventSubsc(
++	ctx context.Context, request *IndEventSubscRequest, subscription *models.CapifEventSubscription,
++) (*IndEventSubscResponse, error) {
++	return a.update(ctx, request, http.MethodPut, subscription, "application/json", "UpdateIndEventSubsc")
++}
++
++/*
++ModifyIndEventSubsc modifies a subscription to CAPIF events with a JSON merge
++patch (Update_Event_Subscription): PATCH {apiRoot}/capif-events/v1/
++{subscriberId}/subscriptions/{subscriptionId}, application/merge-patch+json
++(TS 29.222 clauses 5.4.2.5 and 8.3.2.3.3.3).
++
++@return IndEventSubscResponse
++*/
++func (a *IndividualCAPIFEventsSubscriptionDocumentApiService) ModifyIndEventSubsc(
++	ctx context.Context, request *IndEventSubscRequest, patch *models.CapifEventSubscriptionPatch,
++) (*IndEventSubscResponse, error) {
++	return a.update(ctx, request, http.MethodPatch, patch, "application/merge-patch+json", "ModifyIndEventSubsc")
++}
++
++type DeleteIndEventSubscResponse struct{}
++
++/*
++DeleteIndEventSubsc unsubscribes from CAPIF events (Unsubscribe_Event):
++DELETE {apiRoot}/capif-events/v1/{subscriberId}/subscriptions/
++{subscriptionId} (TS 29.222 clauses 5.4.2.3 and 8.3.2.3.3.1).
++
++@return DeleteIndEventSubscResponse
++*/
++func (a *IndividualCAPIFEventsSubscriptionDocumentApiService) DeleteIndEventSubsc(
++	ctx context.Context, request *IndEventSubscRequest,
++) (*DeleteIndEventSubscResponse, error) {
++	path, err := request.path()
++	if err != nil {
++		return nil, err
++	}
++	body, resp, err := do(ctx, a.client.cfg, http.MethodDelete, path, nil, "", nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 204 {
++		return &DeleteIndEventSubscResponse{}, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in DeleteIndEventSubsc", resp.StatusCode)
++}
+diff -ruN a/capif/Events/client.go b/capif/Events/client.go
+--- a/capif/Events/client.go
++++ b/capif/Events/client.go
+@@ -0,0 +1,40 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Events
++
++// APIClient manages communication with the Events API v1.4.0.
++// In most cases there should be only one, shared, APIClient.
++type APIClient struct {
++	cfg    *Configuration
++	common service // Reuse a single struct instead of allocating one for each service on the heap.
++
++	// API Services
++	CAPIFEventsSubscriptionsCollectionApi        *CAPIFEventsSubscriptionsCollectionApiService
++	IndividualCAPIFEventsSubscriptionDocumentApi *IndividualCAPIFEventsSubscriptionDocumentApiService
++}
++
++type service struct {
++	client *APIClient
++}
++
++// NewAPIClient creates a new API client.
++func NewAPIClient(cfg *Configuration) *APIClient {
++	c := &APIClient{}
++	c.cfg = cfg
++	c.common.client = c
++
++	// API Services
++	c.CAPIFEventsSubscriptionsCollectionApi = (*CAPIFEventsSubscriptionsCollectionApiService)(&c.common)
++	c.IndividualCAPIFEventsSubscriptionDocumentApi = (*IndividualCAPIFEventsSubscriptionDocumentApiService)(&c.common)
++
++	return c
++}
+diff -ruN a/capif/Events/client_test.go b/capif/Events/client_test.go
+--- a/capif/Events/client_test.go
++++ b/capif/Events/client_test.go
+@@ -0,0 +1,94 @@
++package Events
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++func newClient(t *testing.T, handler http.HandlerFunc) *APIClient {
++	t.Helper()
++	server := httptest.NewServer(handler)
++	t.Cleanup(server.Close)
++	cfg := NewConfiguration()
++	cfg.SetBasePath(server.URL)
++	cfg.SetHTTPClient(server.Client())
++	return NewAPIClient(cfg)
++}
++
++// TestEventSubscriptionLifecycle covers the four operations of TS 29.222
++// clause 8.3.2: the PATCH goes as a JSON merge patch (RFC 7396) with only the
++// attributes that change.
++func TestEventSubscriptionLifecycle(t *testing.T) {
++	var got []string
++	client := newClient(t, func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		got = append(got, r.Method+" "+r.URL.EscapedPath()+" "+r.Header.Get("Content-Type")+" "+string(body))
++		switch r.Method {
++		case http.MethodPost:
++			w.Header().Set("Location", "https://ccf/capif-events/v1/sub%2F1/subscriptions/s1")
++			w.Header().Set("Content-Type", "application/json")
++			w.WriteHeader(http.StatusCreated)
++			_, _ = w.Write(body)
++		case http.MethodPut:
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = w.Write(body)
++		case http.MethodPatch:
++			w.WriteHeader(http.StatusNoContent)
++		case http.MethodDelete:
++			w.Header().Set("Content-Type", "application/problem+json")
++			w.WriteHeader(http.StatusNotFound)
++			_, _ = w.Write([]byte(`{"status":404,"cause":"SUBSCRIPTION_NOT_FOUND"}`))
++		}
++	})
++	ctx := context.Background()
++	sub := models.CapifEventSubscription{
++		Events:                  []models.CapifEvent{models.CapifEvent_API_INVOKER_OFFBOARDED},
++		EventFilters:            []models.CapifEventFilter{{}},
++		NotificationDestination: "https://nef/capif-notify/v1/events",
++		SupportedFeatures:       "4",
++	}
++	created, err := client.CAPIFEventsSubscriptionsCollectionApi.CreateEventSubsc(ctx,
++		&CreateEventSubscRequest{SubscriberId: ptr("sub/1"), EventSubscription: &sub})
++	if err != nil || created.Location == "" || created.EventSubscription.SupportedFeatures != "4" {
++		t.Fatalf("POST: %+v %v", created, err)
++	}
++	ind := &IndEventSubscRequest{SubscriberId: ptr("sub/1"), SubscriptionId: ptr("s1")}
++	updated, err := client.IndividualCAPIFEventsSubscriptionDocumentApi.UpdateIndEventSubsc(ctx, ind, &sub)
++	if err != nil || updated.NoContent || len(updated.EventSubscription.Events) != 1 {
++		t.Fatalf("PUT: %+v %v", updated, err)
++	}
++	modified, err := client.IndividualCAPIFEventsSubscriptionDocumentApi.ModifyIndEventSubsc(ctx, ind,
++		&models.CapifEventSubscriptionPatch{NotificationDestination: "https://nef2/events"})
++	if err != nil || !modified.NoContent {
++		t.Fatalf("PATCH: %+v %v", modified, err)
++	}
++	_, err = client.IndividualCAPIFEventsSubscriptionDocumentApi.DeleteIndEventSubsc(ctx, ind)
++	var apiErr openapi.GenericOpenAPIError
++	if !errors.As(err, &apiErr) || apiErr.ErrorStatus != http.StatusNotFound ||
++		apiErr.ErrorModel.(OperationError).ProblemDetails.Cause != "SUBSCRIPTION_NOT_FOUND" {
++		t.Fatalf("DELETE: %v", err)
++	}
++
++	body, _ := json.Marshal(sub)
++	want := []string{
++		"POST /capif-events/v1/sub%2F1/subscriptions application/json " + string(body),
++		"PUT /capif-events/v1/sub%2F1/subscriptions/s1 application/json " + string(body),
++		`PATCH /capif-events/v1/sub%2F1/subscriptions/s1 application/merge-patch+json {"notificationDestination":"https://nef2/events"}`,
++		"DELETE /capif-events/v1/sub%2F1/subscriptions/s1  ",
++	}
++	for i := range want {
++		if i >= len(got) || got[i] != want[i] {
++			t.Fatalf("request %d: %q, want %q", i, got, want[i])
++		}
++	}
++}
++
++func ptr[T any](v T) *T { return &v }
+diff -ruN a/capif/Events/configuration.go b/capif/Events/configuration.go
+--- a/capif/Events/configuration.go
++++ b/capif/Events/configuration.go
+@@ -0,0 +1,93 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package Events
++
++import (
++	"net/http"
++	"strings"
++
++	"github.com/free5gc/openapi"
++)
++
++type Configuration struct {
++	url           string
++	basePath      string
++	host          string
++	defaultHeader map[string]string
++	userAgent     string
++	httpClient    *http.Client
++	MetricsHook   openapi.RequestMetricsHook
++}
++
++func NewConfiguration() *Configuration {
++	cfg := &Configuration{
++		basePath:      "https://example.com/capif-events/v1",
++		url:           "{apiRoot}/capif-events/v1",
++		defaultHeader: make(map[string]string),
++		userAgent:     "OpenAPI-Generator/1.0.0/go",
++		MetricsHook:   nil, // no-op unless the caller sets it
++	}
++	return cfg
++}
++
++func (c *Configuration) SetBasePath(apiRoot string) {
++	url := c.url
++
++	// Replace apiRoot
++	url = strings.Replace(url, "{"+"apiRoot"+"}", apiRoot, -1)
++
++	c.basePath = url
++}
++
++func (c *Configuration) BasePath() string {
++	return c.basePath
++}
++
++func (c *Configuration) Host() string {
++	return c.host
++}
++
++func (c *Configuration) SetHost(host string) {
++	c.host = host
++}
++
++func (c *Configuration) UserAgent() string {
++	return c.userAgent
++}
++
++func (c *Configuration) SetUserAgent(userAgent string) {
++	c.userAgent = userAgent
++}
++
++func (c *Configuration) DefaultHeader() map[string]string {
++	return c.defaultHeader
++}
++
++func (c *Configuration) AddDefaultHeader(key string, value string) {
++	c.defaultHeader[key] = value
++}
++
++func (c *Configuration) HTTPClient() *http.Client {
++	return c.httpClient
++}
++
++func (c *Configuration) SetHTTPClient(client *http.Client) {
++	c.httpClient = client
++}
++
++func (c *Configuration) Metrics() openapi.RequestMetricsHook {
++	return c.MetricsHook
++}
++
++func (c *Configuration) SetMetrics(h openapi.RequestMetricsHook) {
++	c.MetricsHook = h
++}
+diff -ruN a/capif/LoggingAPIInvocation/api_common.go b/capif/LoggingAPIInvocation/api_common.go
+--- a/capif/LoggingAPIInvocation/api_common.go
++++ b/capif/LoggingAPIInvocation/api_common.go
+@@ -0,0 +1,99 @@
++/*
++ * CAPIF_Logging_API_Invocation_API
++ *
++ * API for invocation logs.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package LoggingAPIInvocation
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/url"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++// OperationError carries the error representation of a CAPIF operation: a
++// ProblemDetails for the error status codes of TS 29.122 table 5.2.6-1
++// (TS 29.222 clause 7.7), or the Location header of a 307/308 redirection
++// (TS 29.122 clause 5.2.10).
++type OperationError struct {
++	Location       string
++	ProblemDetails models.ProblemDetails
++}
++
++// mandatoryErrorCodes are the error status codes of TS 29.122 table 5.2.6-1,
++// plus 414 of the GET methods of TS 29.222.
++var mandatoryErrorCodes = map[int]bool{
++	400: true, 401: true, 403: true, 404: true, 406: true, 411: true, 413: true,
++	414: true, 415: true, 429: true, 500: true, 503: true,
++}
++
++// do sends a request with an optional JSON body and returns the raw response.
++func do(ctx context.Context, cfg *Configuration, method, path string, body interface{},
++	query url.Values,
++) ([]byte, *http.Response, error) {
++	localVarHeaderParams := map[string]string{
++		"Accept": "application/json, application/problem+json",
++	}
++	if body != nil {
++		localVarHeaderParams["Content-Type"] = "application/json"
++	}
++	if query == nil {
++		query = url.Values{}
++	}
++
++	r, err := openapi.PrepareRequest(ctx, cfg, cfg.BasePath()+path, method, body,
++		localVarHeaderParams, query, url.Values{}, "", "", nil)
++	if err != nil {
++		return nil, nil, err
++	}
++	return send(cfg, r)
++}
++
++func send(cfg *Configuration, r *http.Request) ([]byte, *http.Response, error) {
++	localVarHTTPResponse, err := openapi.CallAPI(cfg, r)
++	if err != nil || localVarHTTPResponse == nil {
++		return nil, nil, err
++	}
++
++	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err = localVarHTTPResponse.Body.Close(); err != nil {
++		return nil, nil, err
++	}
++	return localVarBody, localVarHTTPResponse, nil
++}
++
++// decodeError builds the GenericOpenAPIError for a non-successful status, or
++// returns false if the status is not declared for the operation.
++func decodeError(body []byte, resp *http.Response) (error, bool) {
++	apiError := openapi.GenericOpenAPIError{
++		RawBody:     body,
++		ErrorStatus: resp.StatusCode,
++	}
++	var v OperationError
++	switch {
++	case resp.StatusCode == 307 || resp.StatusCode == 308:
++		v.Location = resp.Header.Get("Location")
++	case mandatoryErrorCodes[resp.StatusCode]:
++		if len(body) > 0 {
++			// A body that is not a ProblemDetails is kept only in RawBody.
++			_ = openapi.Deserialize(&v.ProblemDetails, body, resp.Header.Get("Content-Type"))
++		}
++	default:
++		return nil, false
++	}
++	apiError.ErrorModel = v
++	return apiError, true
++}
+diff -ruN a/capif/LoggingAPIInvocation/api_logs_collection.go b/capif/LoggingAPIInvocation/api_logs_collection.go
+--- a/capif/LoggingAPIInvocation/api_logs_collection.go
++++ b/capif/LoggingAPIInvocation/api_logs_collection.go
+@@ -0,0 +1,63 @@
++/*
++ * CAPIF_Logging_API_Invocation_API
++ *
++ * API for invocation logs.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package LoggingAPIInvocation
++
++import (
++	"context"
++	"net/http"
++	"net/url"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++)
++
++type LogsCollectionApiService service
++
++type CreateLogEntServAPIInvResponse struct {
++	// URI of the log entry.
++	Location      string
++	InvocationLog models.CapifInvocationLog
++}
++
++/*
++CreateLogEntServAPIInv logs service API invocations at the CAPIF core
++function (Log_API_Invocation): POST {apiRoot}/api-invocation-logs/v1/
++{aefId}/logs (TS 29.222 clauses 5.8.2.2 and 8.7.2.2.3.1).
++
++@return CreateLogEntServAPIInvResponse
++*/
++func (a *LogsCollectionApiService) CreateLogEntServAPIInv(
++	ctx context.Context, aefId string, log *models.CapifInvocationLog,
++) (*CreateLogEntServAPIInvResponse, error) {
++	var localVarReturnValue CreateLogEntServAPIInvResponse
++
++	if log == nil {
++		return nil, openapi.ReportError("the invocation log is required and must be specified")
++	}
++	body, resp, err := do(ctx, a.client.cfg, http.MethodPost, "/"+url.PathEscape(aefId)+"/logs", log, nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 201 {
++		err = openapi.Deserialize(&localVarReturnValue.InvocationLog, body, resp.Header.Get("Content-Type"))
++		if err != nil {
++			return nil, err
++		}
++		localVarReturnValue.Location = resp.Header.Get("Location")
++		return &localVarReturnValue, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in CreateLogEntServAPIInv", resp.StatusCode)
++}
+diff -ruN a/capif/LoggingAPIInvocation/client.go b/capif/LoggingAPIInvocation/client.go
+--- a/capif/LoggingAPIInvocation/client.go
++++ b/capif/LoggingAPIInvocation/client.go
+@@ -0,0 +1,38 @@
++/*
++ * CAPIF_Logging_API_Invocation_API
++ *
++ * API for invocation logs.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package LoggingAPIInvocation
++
++// APIClient manages communication with the LoggingAPIInvocation API v1.4.0.
++// In most cases there should be only one, shared, APIClient.
++type APIClient struct {
++	cfg    *Configuration
++	common service // Reuse a single struct instead of allocating one for each service on the heap.
++
++	// API Services
++	LogsCollectionApi *LogsCollectionApiService
++}
++
++type service struct {
++	client *APIClient
++}
++
++// NewAPIClient creates a new API client.
++func NewAPIClient(cfg *Configuration) *APIClient {
++	c := &APIClient{}
++	c.cfg = cfg
++	c.common.client = c
++
++	// API Services
++	c.LogsCollectionApi = (*LogsCollectionApiService)(&c.common)
++
++	return c
++}
+diff -ruN a/capif/LoggingAPIInvocation/configuration.go b/capif/LoggingAPIInvocation/configuration.go
+--- a/capif/LoggingAPIInvocation/configuration.go
++++ b/capif/LoggingAPIInvocation/configuration.go
+@@ -0,0 +1,93 @@
++/*
++ * CAPIF_Logging_API_Invocation_API
++ *
++ * API for invocation logs.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package LoggingAPIInvocation
++
++import (
++	"net/http"
++	"strings"
++
++	"github.com/free5gc/openapi"
++)
++
++type Configuration struct {
++	url           string
++	basePath      string
++	host          string
++	defaultHeader map[string]string
++	userAgent     string
++	httpClient    *http.Client
++	MetricsHook   openapi.RequestMetricsHook
++}
++
++func NewConfiguration() *Configuration {
++	cfg := &Configuration{
++		basePath:      "https://example.com/api-invocation-logs/v1",
++		url:           "{apiRoot}/api-invocation-logs/v1",
++		defaultHeader: make(map[string]string),
++		userAgent:     "OpenAPI-Generator/1.0.0/go",
++		MetricsHook:   nil, // no-op unless the caller sets it
++	}
++	return cfg
++}
++
++func (c *Configuration) SetBasePath(apiRoot string) {
++	url := c.url
++
++	// Replace apiRoot
++	url = strings.Replace(url, "{"+"apiRoot"+"}", apiRoot, -1)
++
++	c.basePath = url
++}
++
++func (c *Configuration) BasePath() string {
++	return c.basePath
++}
++
++func (c *Configuration) Host() string {
++	return c.host
++}
++
++func (c *Configuration) SetHost(host string) {
++	c.host = host
++}
++
++func (c *Configuration) UserAgent() string {
++	return c.userAgent
++}
++
++func (c *Configuration) SetUserAgent(userAgent string) {
++	c.userAgent = userAgent
++}
++
++func (c *Configuration) DefaultHeader() map[string]string {
++	return c.defaultHeader
++}
++
++func (c *Configuration) AddDefaultHeader(key string, value string) {
++	c.defaultHeader[key] = value
++}
++
++func (c *Configuration) HTTPClient() *http.Client {
++	return c.httpClient
++}
++
++func (c *Configuration) SetHTTPClient(client *http.Client) {
++	c.httpClient = client
++}
++
++func (c *Configuration) Metrics() openapi.RequestMetricsHook {
++	return c.MetricsHook
++}
++
++func (c *Configuration) SetMetrics(h openapi.RequestMetricsHook) {
++	c.MetricsHook = h
++}
+diff -ruN a/capif/Security/api_individual_trusted_api_invoker_store.go b/capif/Security/api_individual_trusted_api_invoker_store.go
+--- a/capif/Security/api_individual_trusted_api_invoker_store.go
++++ b/capif/Security/api_individual_trusted_api_invoker_store.go
+@@ -223,3 +223,62 @@
+ 	}
+ 	return nil, openapi.ReportError("%d is not a valid status code in GetOAuthIndAPIInv", resp.StatusCode)
+ }
++
++type DeleteSecIndTrustedAPIInvResponse struct{}
++
++/*
++DeleteSecIndTrustedAPIInv revokes the authorization of an API invoker for
++every service API and deletes its security context (Revoke_Authorization):
++DELETE {apiRoot}/capif-security/v1/trustedInvokers/{apiInvokerId} (TS 29.222
++clauses 5.6.2.5 and 8.5.2.3.3.2).
++
++@return DeleteSecIndTrustedAPIInvResponse
++*/
++func (a *IndividualTrustedAPIInvokerStoreApiService) DeleteSecIndTrustedAPIInv(
++	ctx context.Context, apiInvokerId string,
++) (*DeleteSecIndTrustedAPIInvResponse, error) {
++	body, resp, err := do(ctx, a.client.cfg, http.MethodDelete,
++		"/trustedInvokers/"+url.PathEscape(apiInvokerId), nil, nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 204 {
++		return &DeleteSecIndTrustedAPIInvResponse{}, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in DeleteSecIndTrustedAPIInv", resp.StatusCode)
++}
++
++type DeleteAuthIndAPIInvForAPIsResponse struct{}
++
++/*
++DeleteAuthIndAPIInvForAPIs revokes the authorization of an API invoker for
++some service APIs (Revoke_Authorization): POST {apiRoot}/capif-security/v1/
++trustedInvokers/{apiInvokerId}/delete, with a SecurityNotification (TS 29.222
++clauses 5.6.2.5 and 8.5.2.3.4.3).
++
++@return DeleteAuthIndAPIInvForAPIsResponse
++*/
++func (a *IndividualTrustedAPIInvokerStoreApiService) DeleteAuthIndAPIInvForAPIs(
++	ctx context.Context, apiInvokerId string, notification *models.CapifSecurityNotification,
++) (*DeleteAuthIndAPIInvForAPIsResponse, error) {
++	if notification == nil {
++		return nil, openapi.ReportError("the security notification is required and must be specified")
++	}
++	body, resp, err := do(ctx, a.client.cfg, http.MethodPost,
++		"/trustedInvokers/"+url.PathEscape(apiInvokerId)+"/delete", notification, nil)
++	if err != nil || resp == nil {
++		return nil, err
++	}
++
++	if resp.StatusCode == 204 {
++		return &DeleteAuthIndAPIInvForAPIsResponse{}, nil
++	}
++	if apiError, ok := decodeError(body, resp); ok {
++		return nil, apiError
++	}
++	return nil, openapi.ReportError("%d is not a valid status code in DeleteAuthIndAPIInvForAPIs", resp.StatusCode)
++}
+diff -ruN a/models/model_capif_cause.go b/models/model_capif_cause.go
+--- a/models/model_capif_cause.go
++++ b/models/model_capif_cause.go
+@@ -0,0 +1,24 @@
++/*
++ * CAPIF_Security_API
++ *
++ * API for CAPIF security management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifCause is the cause of the revocation of the authorization of an API
++// invoker (TS 29.222 clause 8.5.4.3.3).
++type CapifCause string
++
++// List of CapifCause
++const (
++	CapifCause_OVERLIMIT_USAGE     CapifCause = "OVERLIMIT_USAGE"
++	CapifCause_UNEXPECTED_REASON   CapifCause = "UNEXPECTED_REASON"
++	CapifCause_AUTHORIZATION_ISSUE CapifCause = "AUTHORIZATION_ISSUE"
++	CapifCause_OTHER_REASON        CapifCause = "OTHER_REASON"
++)
+diff -ruN a/models/model_capif_event_detail.go b/models/model_capif_event_detail.go
+--- a/models/model_capif_event_detail.go
++++ b/models/model_capif_event_detail.go
+@@ -0,0 +1,30 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifEventDetail represents the details of a reported CAPIF event (TS 29.222
++// clause 8.3.4.2.5), of the Enhanced_event_report feature. The attributes
++// accCtrlPolList, apiTopoHide, onboardingCriteria, onboardedCount and
++// discoveryCount, of the events of the access control policies, of the
++// topology hiding and of the CAPIF_Ext1 feature, are not modelled.
++type CapifEventDetail struct {
++	// The service APIs as published by the APF (SERVICE_API_UPDATE).
++	ServiceAPIDescriptions []CapifServiceApiDescription `json:"serviceAPIDescriptions,omitempty" yaml:"serviceAPIDescriptions" bson:"serviceAPIDescriptions,omitempty"`
++	// Identifiers of the service APIs (SERVICE_API_AVAILABLE and
++	// SERVICE_API_UNAVAILABLE).
++	ApiIds []string `json:"apiIds,omitempty" yaml:"apiIds" bson:"apiIds,omitempty"`
++	// Identifiers of the API invokers (the API_INVOKER_* events).
++	ApiInvokerIds []string `json:"apiInvokerIds,omitempty" yaml:"apiInvokerIds" bson:"apiInvokerIds,omitempty"`
++	// Logs of the service API invocations (SERVICE_API_INVOCATION_SUCCESS and
++	// SERVICE_API_INVOCATION_FAILURE).
++	InvocationLogs []CapifInvocationLog `json:"invocationLogs,omitempty" yaml:"invocationLogs" bson:"invocationLogs,omitempty"`
++}
+diff -ruN a/models/model_capif_event_filter.go b/models/model_capif_event_filter.go
+--- a/models/model_capif_event_filter.go
++++ b/models/model_capif_event_filter.go
+@@ -0,0 +1,24 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifEventFilter is the filter of one subscribed CAPIF event (TS 29.222
++// clause 8.3.4.2.4), of the Enhanced_event_report feature. An empty filter,
++// without any attribute, does not filter.
++type CapifEventFilter struct {
++	// Identifiers of the targeted service APIs.
++	ApiIds []string `json:"apiIds,omitempty" yaml:"apiIds" bson:"apiIds,omitempty"`
++	// Identifiers of the targeted API invokers.
++	ApiInvokerIds []string `json:"apiInvokerIds,omitempty" yaml:"apiInvokerIds" bson:"apiInvokerIds,omitempty"`
++	// Identifiers of the targeted API exposing functions.
++	AefIds []string `json:"aefIds,omitempty" yaml:"aefIds" bson:"aefIds,omitempty"`
++}
+diff -ruN a/models/model_capif_event.go b/models/model_capif_event.go
+--- a/models/model_capif_event.go
++++ b/models/model_capif_event.go
+@@ -0,0 +1,35 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifEvent is a CAPIF event (TS 29.222 clause 8.3.4.3.3).
++type CapifEvent string
++
++// List of CapifEvent
++const (
++	CapifEvent_SERVICE_API_AVAILABLE                       CapifEvent = "SERVICE_API_AVAILABLE"
++	CapifEvent_SERVICE_API_UNAVAILABLE                     CapifEvent = "SERVICE_API_UNAVAILABLE"
++	CapifEvent_SERVICE_API_UPDATE                          CapifEvent = "SERVICE_API_UPDATE"
++	CapifEvent_API_INVOKER_ONBOARDED                       CapifEvent = "API_INVOKER_ONBOARDED"
++	CapifEvent_API_INVOKER_OFFBOARDED                      CapifEvent = "API_INVOKER_OFFBOARDED"
++	CapifEvent_SERVICE_API_INVOCATION_SUCCESS              CapifEvent = "SERVICE_API_INVOCATION_SUCCESS"
++	CapifEvent_SERVICE_API_INVOCATION_FAILURE              CapifEvent = "SERVICE_API_INVOCATION_FAILURE"
++	CapifEvent_ACCESS_CONTROL_POLICY_UPDATE                CapifEvent = "ACCESS_CONTROL_POLICY_UPDATE"
++	CapifEvent_ACCESS_CONTROL_POLICY_UNAVAILABLE           CapifEvent = "ACCESS_CONTROL_POLICY_UNAVAILABLE"
++	CapifEvent_API_INVOKER_AUTHORIZATION_REVOKED           CapifEvent = "API_INVOKER_AUTHORIZATION_REVOKED"
++	CapifEvent_API_INVOKER_UPDATED                         CapifEvent = "API_INVOKER_UPDATED"
++	CapifEvent_API_TOPOLOGY_HIDING_CREATED                 CapifEvent = "API_TOPOLOGY_HIDING_CREATED"
++	CapifEvent_API_TOPOLOGY_HIDING_REVOKED                 CapifEvent = "API_TOPOLOGY_HIDING_REVOKED"
++	CapifEvent_API_INVOKER_ONBOARDING_CRITERIA_FAILED      CapifEvent = "API_INVOKER_ONBOARDING_CRITERIA_FAILED"
++	CapifEvent_SERVICE_API_ONBOARDED_BY_API_INVOKERS_COUNT CapifEvent = "SERVICE_API_ONBOARDED_BY_API_INVOKERS_COUNT"
++	CapifEvent_SERVICE_API_DISCOVERY_BY_API_INVOKERS_COUNT CapifEvent = "SERVICE_API_DISCOVERY_BY_API_INVOKERS_COUNT"
++)
+diff -ruN a/models/model_capif_event_notification.go b/models/model_capif_event_notification.go
+--- a/models/model_capif_event_notification.go
++++ b/models/model_capif_event_notification.go
+@@ -0,0 +1,22 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifEventNotification represents a notification of one CAPIF event
++// (TS 29.222 clause 8.3.4.2.3).
++type CapifEventNotification struct {
++	// Identifier of the subscription of the notification.
++	SubscriptionId string     `json:"subscriptionId" yaml:"subscriptionId" bson:"subscriptionId,omitempty"`
++	Events         CapifEvent `json:"events" yaml:"events" bson:"events,omitempty"`
++	// Details of the event, with the Enhanced_event_report feature.
++	EventDetail *CapifEventDetail `json:"eventDetail,omitempty" yaml:"eventDetail" bson:"eventDetail,omitempty"`
++}
+diff -ruN a/models/model_capif_event_subscription.go b/models/model_capif_event_subscription.go
+--- a/models/model_capif_event_subscription.go
++++ b/models/model_capif_event_subscription.go
+@@ -0,0 +1,34 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifEventSubscription represents a CAPIF events subscription (TS 29.222
++// clause 8.3.4.2.2). eventReq is the ReportingInformation of TS 29.523, of
++// which only immRep, notifMethod, maxReportNbr, monDur and repPeriod apply to
++// CAPIF (table 8.3.4.1-2).
++type CapifEventSubscription struct {
++	// The subscribed events.
++	Events []CapifEvent `json:"events" yaml:"events" bson:"events,omitempty"`
++	// One filter per event, in the order of events (Enhanced_event_report).
++	EventFilters []CapifEventFilter `json:"eventFilters,omitempty" yaml:"eventFilters" bson:"eventFilters,omitempty"`
++	// Reporting requirements of the subscription (Enhanced_event_report).
++	EventReq *ReportingInformation `json:"eventReq,omitempty" yaml:"eventReq" bson:"eventReq,omitempty"`
++	// URI where the notifications are delivered.
++	NotificationDestination string `json:"notificationDestination" yaml:"notificationDestination" bson:"notificationDestination,omitempty"`
++	// Test notification requested (Notification_test_event).
++	RequestTestNotification bool `json:"requestTestNotification,omitempty" yaml:"requestTestNotification" bson:"requestTestNotification,omitempty"`
++	// Delivery over Websocket (Notification_websocket).
++	WebsockNotifConfig *WebsockNotifConfig `json:"websockNotifConfig,omitempty" yaml:"websockNotifConfig" bson:"websockNotifConfig,omitempty"`
++	// A string used to indicate the features supported by an API (TS 29.571);
++	// provided in the POST request and in its response.
++	SupportedFeatures string `json:"supportedFeatures,omitempty" yaml:"supportedFeatures" bson:"supportedFeatures,omitempty"`
++}
+diff -ruN a/models/model_capif_event_subscription_patch.go b/models/model_capif_event_subscription_patch.go
+--- a/models/model_capif_event_subscription_patch.go
++++ b/models/model_capif_event_subscription_patch.go
+@@ -0,0 +1,22 @@
++/*
++ * CAPIF_Events_API
++ *
++ * API for event subscription management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifEventSubscriptionPatch represents the modifications of a CAPIF events
++// subscription (TS 29.222 clause 8.3.4.2.8). It is sent as a JSON merge patch,
++// application/merge-patch+json (RFC 7396): an absent attribute stays as it is.
++type CapifEventSubscriptionPatch struct {
++	Events                  []CapifEvent          `json:"events,omitempty" yaml:"events" bson:"events,omitempty"`
++	EventFilters            []CapifEventFilter    `json:"eventFilters,omitempty" yaml:"eventFilters" bson:"eventFilters,omitempty"`
++	EventReq                *ReportingInformation `json:"eventReq,omitempty" yaml:"eventReq" bson:"eventReq,omitempty"`
++	NotificationDestination string                `json:"notificationDestination,omitempty" yaml:"notificationDestination" bson:"notificationDestination,omitempty"`
++}
+diff -ruN a/models/model_capif_invocation_log.go b/models/model_capif_invocation_log.go
+--- a/models/model_capif_invocation_log.go
++++ b/models/model_capif_invocation_log.go
+@@ -0,0 +1,25 @@
++/*
++ * CAPIF_Logging_API_Invocation_API
++ *
++ * API for invocation logs.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifInvocationLog represents the logs of the service API invocations of an
++// API invoker at an API exposing function (TS 29.222 clause 8.7.4.2.2).
++type CapifInvocationLog struct {
++	// Identifier of the API exposing function that logs the invocations.
++	AefId string `json:"aefId" yaml:"aefId" bson:"aefId,omitempty"`
++	// Identifier of the API invoker that invoked the service API.
++	ApiInvokerId string     `json:"apiInvokerId" yaml:"apiInvokerId" bson:"apiInvokerId,omitempty"`
++	Logs         []CapifLog `json:"logs" yaml:"logs" bson:"logs,omitempty"`
++	// A string used to indicate the features supported by an API (TS 29.571);
++	// provided in the POST request and in its response.
++	SupportedFeatures string `json:"supportedFeatures,omitempty" yaml:"supportedFeatures" bson:"supportedFeatures,omitempty"`
++}
+diff -ruN a/models/model_capif_invocation_logs.go b/models/model_capif_invocation_logs.go
+--- a/models/model_capif_invocation_logs.go
++++ b/models/model_capif_invocation_logs.go
+@@ -0,0 +1,22 @@
++/*
++ * CAPIF_Auditing_API
++ *
++ * API for auditing.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifInvocationLogs represents several logs of service API invocations
++// (TS 29.222 clause 8.8.4.2.2). The InvocationLog items carry no
++// supportedFeatures.
++type CapifInvocationLogs struct {
++	MultipleInvocationLogs []CapifInvocationLog `json:"multipleInvocationLogs" yaml:"multipleInvocationLogs" bson:"multipleInvocationLogs,omitempty"`
++	// A string used to indicate the features supported by an API (TS 29.571);
++	// present when the request has supported-features.
++	SupportedFeatures string `json:"supportedFeatures,omitempty" yaml:"supportedFeatures" bson:"supportedFeatures,omitempty"`
++}
+diff -ruN a/models/model_capif_invocation_logs_retrieve_res.go b/models/model_capif_invocation_logs_retrieve_res.go
+--- a/models/model_capif_invocation_logs_retrieve_res.go
++++ b/models/model_capif_invocation_logs_retrieve_res.go
+@@ -0,0 +1,73 @@
++/*
++ * CAPIF_Auditing_API
++ *
++ * API for auditing.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++import (
++	"encoding/json"
++	"errors"
++)
++
++// CapifInvocationLogsRetrieveRes is the result of Query_API_Invocation_Log
++// (TS 29.222 clause 8.8.4.4.1): oneOf InvocationLog and InvocationLogs.
++// Exactly one of the two fields is set.
++type CapifInvocationLogsRetrieveRes struct {
++	InvocationLog  *CapifInvocationLog
++	InvocationLogs *CapifInvocationLogs
++}
++
++var errInvocationLogsRetrieveRes = errors.New(
++	"InvocationLogsRetrieveRes is exactly one of InvocationLog and InvocationLogs")
++
++// MarshalJSON writes the alternative that is set.
++func (r CapifInvocationLogsRetrieveRes) MarshalJSON() ([]byte, error) {
++	switch {
++	case r.InvocationLog != nil && r.InvocationLogs == nil:
++		return json.Marshal(r.InvocationLog)
++	case r.InvocationLogs != nil && r.InvocationLog == nil:
++		return json.Marshal(r.InvocationLogs)
++	}
++	return nil, errInvocationLogsRetrieveRes
++}
++
++// UnmarshalJSON reads the alternative whose required attributes are present:
++// aefId, apiInvokerId and logs for InvocationLog, multipleInvocationLogs for
++// InvocationLogs. An object with both, or with neither, matches no single
++// alternative of the oneOf.
++func (r *CapifInvocationLogsRetrieveRes) UnmarshalJSON(data []byte) error {
++	var attrs map[string]json.RawMessage
++	if err := json.Unmarshal(data, &attrs); err != nil {
++		return err
++	}
++	has := func(name string) bool {
++		_, ok := attrs[name]
++		return ok
++	}
++	single := has("aefId") && has("apiInvokerId") && has("logs")
++	multiple := has("multipleInvocationLogs")
++	switch {
++	case single && !multiple:
++		var v CapifInvocationLog
++		if err := json.Unmarshal(data, &v); err != nil {
++			return err
++		}
++		*r = CapifInvocationLogsRetrieveRes{InvocationLog: &v}
++	case multiple && !single:
++		var v CapifInvocationLogs
++		if err := json.Unmarshal(data, &v); err != nil {
++			return err
++		}
++		*r = CapifInvocationLogsRetrieveRes{InvocationLogs: &v}
++	default:
++		return errInvocationLogsRetrieveRes
++	}
++	return nil
++}
+diff -ruN a/models/model_capif_invocation_logs_retrieve_res_test.go b/models/model_capif_invocation_logs_retrieve_res_test.go
+--- a/models/model_capif_invocation_logs_retrieve_res_test.go
++++ b/models/model_capif_invocation_logs_retrieve_res_test.go
+@@ -0,0 +1,61 @@
++package models
++
++import (
++	"encoding/json"
++	"testing"
++)
++
++// TestCapifInvocationLogsRetrieveRes checks the oneOf of TS 29.222 clause
++// 8.8.4.4.1: an InvocationLog or an InvocationLogs, never both nor neither.
++func TestCapifInvocationLogsRetrieveRes(t *testing.T) {
++	single := `{"aefId":"aef","apiInvokerId":"inv","logs":[{"apiId":"a","apiName":"3gpp-akma",` +
++		`"apiVersion":"v1","resourceName":"retrieve","protocol":"HTTP_1_1","result":"200"}],"supportedFeatures":"0"}`
++	var r CapifInvocationLogsRetrieveRes
++	if err := json.Unmarshal([]byte(single), &r); err != nil || r.InvocationLog == nil || r.InvocationLogs != nil ||
++		r.InvocationLog.Logs[0].Result != "200" {
++		t.Fatalf("InvocationLog: %+v %v", r, err)
++	}
++	out, err := json.Marshal(r)
++	if err != nil || string(out) != single {
++		t.Fatalf("InvocationLog written as %s, %v", out, err)
++	}
++
++	multiple := `{"multipleInvocationLogs":[` + single + `],"supportedFeatures":"1"}`
++	r = CapifInvocationLogsRetrieveRes{}
++	if err = json.Unmarshal([]byte(multiple), &r); err != nil || r.InvocationLogs == nil || r.InvocationLog != nil ||
++		len(r.InvocationLogs.MultipleInvocationLogs) != 1 || r.InvocationLogs.SupportedFeatures != "1" {
++		t.Fatalf("InvocationLogs: %+v %v", r, err)
++	}
++	if out, err = json.Marshal(r); err != nil || string(out) != multiple {
++		t.Fatalf("InvocationLogs written as %s, %v", out, err)
++	}
++
++	for _, bad := range []string{
++		`{}`,
++		`{"aefId":"aef","logs":[]}`,
++		`{"aefId":"aef","apiInvokerId":"inv","logs":[],"multipleInvocationLogs":[]}`,
++		`[]`,
++	} {
++		if err = json.Unmarshal([]byte(bad), &r); err == nil {
++			t.Errorf("%s read as %+v", bad, r)
++		}
++	}
++	if _, err = json.Marshal(CapifInvocationLogsRetrieveRes{}); err == nil {
++		t.Error("an empty InvocationLogsRetrieveRes written")
++	}
++}
++
++// TestCapifLogParameters checks that the input parameters keep any JSON value
++// and that a latency of 0 ms is written.
++func TestCapifLogParameters(t *testing.T) {
++	zero := int32(0)
++	b, err := json.Marshal(CapifLog{
++		ApiId: "a", ApiName: "n", ApiVersion: "v1", ResourceName: "r", Protocol: CapifProtocol_HTTP_2,
++		Result: "403", InvocationLatency: &zero, InputParameters: map[string]any{"afId": "af1", "anonInd": true},
++	})
++	want := `{"apiId":"a","apiName":"n","apiVersion":"v1","resourceName":"r","protocol":"HTTP_2","result":"403",` +
++		`"invocationLatency":0,"inputParameters":{"afId":"af1","anonInd":true}}`
++	if err != nil || string(b) != want {
++		t.Fatalf("Log written as %s, %v", b, err)
++	}
++}
+diff -ruN a/models/model_capif_log.go b/models/model_capif_log.go
+--- a/models/model_capif_log.go
++++ b/models/model_capif_log.go
+@@ -0,0 +1,47 @@
++/*
++ * CAPIF_Logging_API_Invocation_API
++ *
++ * API for invocation logs.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++import (
++	"time"
++)
++
++// CapifLog represents one service API invocation (TS 29.222 clause 8.7.4.2.3).
++// The attribute netSliceInfo, of the SliceBasedAPIExposure feature, is not
++// modelled.
++type CapifLog struct {
++	// Identifier of the invoked service API.
++	ApiId string `json:"apiId" yaml:"apiId" bson:"apiId,omitempty"`
++	// The <apiName> of the API URI (TS 29.122 clause 5.2.4).
++	ApiName    string `json:"apiName" yaml:"apiName" bson:"apiName,omitempty"`
++	ApiVersion string `json:"apiVersion" yaml:"apiVersion" bson:"apiVersion,omitempty"`
++	// Name of the invoked resource.
++	ResourceName string `json:"resourceName" yaml:"resourceName" bson:"resourceName,omitempty"`
++	// Full URI of the API resource (TS 29.122 clause 5.2.4).
++	Uri       string         `json:"uri,omitempty" yaml:"uri" bson:"uri,omitempty"`
++	Protocol  CapifProtocol  `json:"protocol" yaml:"protocol" bson:"protocol,omitempty"`
++	Operation CapifOperation `json:"operation,omitempty" yaml:"operation" bson:"operation,omitempty"`
++	// For HTTP, the status code of the invocation.
++	Result         string     `json:"result" yaml:"result" bson:"result,omitempty"`
++	InvocationTime *time.Time `json:"invocationTime,omitempty" yaml:"invocationTime" bson:"invocationTime,omitempty"`
++	// DurationMs: from the reception of the request to the sending of the
++	// response at the AEF, in milliseconds.
++	InvocationLatency *int32 `json:"invocationLatency,omitempty" yaml:"invocationLatency" bson:"invocationLatency,omitempty"`
++	// Input and output parameters, of any basic data type of OpenAPI.
++	InputParameters  interface{} `json:"inputParameters,omitempty" yaml:"inputParameters" bson:"inputParameters,omitempty"`
++	OutputParameters interface{} `json:"outputParameters,omitempty" yaml:"outputParameters" bson:"outputParameters,omitempty"`
++	// Interfaces of the API invoker and of the invoked API.
++	SrcInterface  *CapifInterfaceDescription `json:"srcInterface,omitempty" yaml:"srcInterface" bson:"srcInterface,omitempty"`
++	DestInterface *CapifInterfaceDescription `json:"destInterface,omitempty" yaml:"destInterface" bson:"destInterface,omitempty"`
++	// Node identifiers of the forwarding entities (RFC 7239).
++	FwdInterface string `json:"fwdInterface,omitempty" yaml:"fwdInterface" bson:"fwdInterface,omitempty"`
++}
+diff -ruN a/models/model_capif_revoke_authorization_req.go b/models/model_capif_revoke_authorization_req.go
+--- a/models/model_capif_revoke_authorization_req.go
++++ b/models/model_capif_revoke_authorization_req.go
+@@ -0,0 +1,20 @@
++/*
++ * AEF_Security_API
++ *
++ * API for AEF security management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifRevokeAuthorizationReq is the request of the revoke-authorization
++// custom operation (TS 29.222 clause 9.1.4.2.4).
++type CapifRevokeAuthorizationReq struct {
++	RevokeInfo *CapifSecurityNotification `json:"revokeInfo" yaml:"revokeInfo" bson:"revokeInfo,omitempty"`
++	// A string used to indicate the features supported by an API (TS 29.571).
++	SupportedFeatures string `json:"supportedFeatures" yaml:"supportedFeatures" bson:"supportedFeatures,omitempty"`
++}
+diff -ruN a/models/model_capif_revoke_authorization_rsp.go b/models/model_capif_revoke_authorization_rsp.go
+--- a/models/model_capif_revoke_authorization_rsp.go
++++ b/models/model_capif_revoke_authorization_rsp.go
+@@ -0,0 +1,19 @@
++/*
++ * AEF_Security_API
++ *
++ * API for AEF security management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifRevokeAuthorizationRsp is the response of the revoke-authorization
++// custom operation (TS 29.222 clause 9.1.4.2.5).
++type CapifRevokeAuthorizationRsp struct {
++	// A string used to indicate the features supported by an API (TS 29.571).
++	SupportedFeatures string `json:"supportedFeatures" yaml:"supportedFeatures" bson:"supportedFeatures,omitempty"`
++}
+diff -ruN a/models/model_capif_security_notification.go b/models/model_capif_security_notification.go
+--- a/models/model_capif_security_notification.go
++++ b/models/model_capif_security_notification.go
+@@ -0,0 +1,25 @@
++/*
++ * CAPIF_Security_API
++ *
++ * API for CAPIF security management.
++ *
++ * Source file: 3GPP TS 29.222 V19.8.0; Common API Framework for 3GPP Northbound APIs
++ * Url: https://www.3gpp.org/ftp/Specs/archive/29_series/29.222/
++ *
++ * API version: 1.4.0
++ */
++
++package models
++
++// CapifSecurityNotification represents the revocation of the authorization of
++// an API invoker to service APIs (TS 29.222 clause 8.5.4.2.5). The attribute
++// accessToken, of the CAPIF_Ext1 feature, is not modelled.
++type CapifSecurityNotification struct {
++	// API invoker ID assigned by the CAPIF core function.
++	ApiInvokerId string `json:"apiInvokerId" yaml:"apiInvokerId" bson:"apiInvokerId,omitempty"`
++	// Identifier of the API exposing function.
++	AefId string `json:"aefId,omitempty" yaml:"aefId" bson:"aefId,omitempty"`
++	// Identifiers of the service APIs.
++	ApiIds []string   `json:"apiIds" yaml:"apiIds" bson:"apiIds,omitempty"`
++	Cause  CapifCause `json:"cause" yaml:"cause" bson:"cause,omitempty"`
++}

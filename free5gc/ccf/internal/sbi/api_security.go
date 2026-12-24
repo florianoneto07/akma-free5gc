@@ -14,14 +14,20 @@ import (
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/logger"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/util"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/openapi/sbitls"
 )
 
 // HTTPObtainSecurityMethod is Obtain_Security_Method: PUT .../trustedInvokers/
 // {apiInvokerId} (TS 29.222 cl. 5.6.2.2 and 8.5.2.3.3.3), with the client
 // certificate of the API invoker. For each item, the CCF selects the first
 // method preferred by the API invoker that the AEF published and that its
-// policy accepts: only OAUTH (TS 33.122 cl. 6.3.1.2 step 3). Without a common
-// method, selSecurityMethod is absent (table 8.5.4.2.3-1).
+// policy accepts: only OAUTH (TS 33.122 cl. 6.3.1.2 step 3), and none at an
+// AEF where the authorization of every API of the profile is revoked. Without
+// a common method, selSecurityMethod is absent (table 8.5.4.2.3-1: "not
+// allowed by the local policy"). The notification destination is an https
+// URI with a host of the certificate of the API invoker: the CCF checks the
+// API invoker as an HTTPS server when it notifies a revocation (cl. 8.5.3.2;
+// TS 33.122 cl. 6.3.1.1).
 func (s *Server) HTTPObtainSecurityMethod(c *gin.Context) {
 	ctx := s.Context()
 	id := c.Param("apiInvokerId")
@@ -45,9 +51,15 @@ func (s *Server) HTTPObtainSecurityMethod(c *gin.Context) {
 		util.WriteProblem(c, util.Problem(http.StatusBadRequest, util.CauseMandatoryIEMissing, "",
 			util.Param("/notificationDestination", "missing")))
 		return
-	case !isAbsoluteURI(req.NotificationDestination):
+	case !isHTTPSURI(req.NotificationDestination):
 		util.WriteProblem(c, util.Problem(http.StatusBadRequest, util.CauseMandatoryIEIncorrect, "",
-			util.Param("/notificationDestination", "not an absolute URI")))
+			util.Param("/notificationDestination", "not an absolute https URI")))
+		return
+	}
+	dest, _ := url.Parse(req.NotificationDestination)
+	if cert := sbitls.PeerCertificate(c.Request.TLS); cert == nil || cert.VerifyHostname(dest.Hostname()) != nil {
+		util.WriteProblem(c, util.Problem(http.StatusBadRequest, util.CauseMandatoryIEIncorrect, "",
+			util.Param("/notificationDestination", "the host is not in the certificate of the API invoker")))
 		return
 	}
 
@@ -71,7 +83,7 @@ func (s *Server) HTTPObtainSecurityMethod(c *gin.Context) {
 		}
 		si.SelSecurityMethod = ""
 		si.AuthenticationInfo, si.AuthorizationInfo = "", ""
-		if aef != "" {
+		if aef != "" && !ctx.AllRevokedAt(id, aef) {
 			published := ctx.AefSecurityMethods(aef)
 			for _, m := range si.PrefSecurityMethods {
 				if m == models.CapifSecurityMethod_OAUTH && slices.Contains(published, m) {
@@ -92,9 +104,13 @@ func (s *Server) HTTPObtainSecurityMethod(c *gin.Context) {
 		SupportedFeatures:       "0",
 	})
 	for i, si := range items {
-		if si.SelSecurityMethod != "" {
+		switch {
+		case si.SelSecurityMethod != "":
 			logger.CapifLog.Infof("Security method %s for API invoker %s at AEF %s", si.SelSecurityMethod, id, aefs[i])
-		} else {
+		case aefs[i] != "" && ctx.AllRevokedAt(id, aefs[i]):
+			logger.CapifLog.Warnf("No security method for API invoker %s at AEF %s: its authorization is revoked",
+				id, aefs[i])
+		default:
 			logger.CapifLog.Warnf("No common security method for API invoker %s at AEF %q", id, aefs[i])
 		}
 	}
@@ -156,7 +172,32 @@ func (s *Server) HTTPObtainAuthorization(c *gin.Context) {
 		tokenError(c, models.CapifAccessTokenErrError_UNSUPPORTED_GRANT_TYPE, "only client_credentials", basic)
 		return
 	}
+	requested := form.Get("scope")
+	var scope ccf_context.Scope
+	if requested != "" {
+		if scope, err = ccf_context.ParseScope(requested); err != nil {
+			tokenError(c, models.CapifAccessTokenErrError_INVALID_SCOPE, err.Error(), basic)
+			return
+		}
+		for aef, apis := range scope {
+			for _, api := range apis {
+				// A revoked API is no longer authorized (TS 29.222
+				// cl. 5.6.2.5.2), also when the revocation took the
+				// security context.
+				if ctx.RevokedAt(inv.Id, aef, api) {
+					tokenError(c, models.CapifAccessTokenErrError_INVALID_SCOPE,
+						"API "+api+" revoked at AEF "+aef, basic)
+					return
+				}
+			}
+		}
+	}
 	if inv.Security == nil {
+		if len(inv.Revoked) > 0 && scope == nil {
+			tokenError(c, models.CapifAccessTokenErrError_INVALID_SCOPE,
+				"no API to grant: the authorization of the API invoker is revoked", basic)
+			return
+		}
 		tokenError(c, models.CapifAccessTokenErrError_UNAUTHORIZED_CLIENT,
 			"no security method obtained for the API invoker", basic)
 		return
@@ -169,12 +210,7 @@ func (s *Server) HTTPObtainAuthorization(c *gin.Context) {
 	}
 	profile, _ := s.Config().Profile(inv.Profile)
 	granted := ccf_context.Scope{}
-	if requested := form.Get("scope"); requested != "" {
-		scope, err := ccf_context.ParseScope(requested)
-		if err != nil {
-			tokenError(c, models.CapifAccessTokenErrError_INVALID_SCOPE, err.Error(), basic)
-			return
-		}
+	if scope != nil {
 		for aef, apis := range scope {
 			if !oauthAefs[aef] {
 				tokenError(c, models.CapifAccessTokenErrError_INVALID_SCOPE,
@@ -192,10 +228,10 @@ func (s *Server) HTTPObtainAuthorization(c *gin.Context) {
 		granted = scope
 	} else {
 		// Without scope, every API of the profile published at an AEF with
-		// OAUTH (RFC 6749 cl. 3.3).
+		// OAUTH (RFC 6749 cl. 3.3), but the revoked ones.
 		for aef := range oauthAefs {
 			for _, api := range profile.Apis {
-				if ctx.AefPublishes(aef, api) {
+				if ctx.AefPublishes(aef, api) && !ctx.RevokedAt(inv.Id, aef, api) {
 					granted[aef] = append(granted[aef], api)
 				}
 			}

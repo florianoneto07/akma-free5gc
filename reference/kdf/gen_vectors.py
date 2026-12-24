@@ -3,8 +3,11 @@
 Written from the specifications, independently of the Go code:
   - KDF and string encoding: TS 33.220 B.2.0, B.2.1.2 (via akma_kdf.py)
   - K_AKMA, A-TID, K_AF: TS 33.535 A.2, A.3, A.4
-  - SUPI as KDF parameter: TS 33.501 A.7.0 (IMSI digits, no "imsi-" prefix)
-  - Home Network Domain: TS 23.003 cl. 28.2
+  - SUPI as KDF parameter: TS 33.501 A.7.0 (IMSI digits, no "imsi-" prefix;
+    for NSI, GCI and GLI, the NAI of TS 23.003 cl. 28.7.2, 28.15.2, 28.16.2,
+    as a character string of TS 33.220 B.2.1.2)
+  - Home Network Domain: TS 23.003 cl. 28.2; for a SUPI in NAI format, the
+    realm of the NAI (TS 23.003 cl. 2.2B)
   - A-KID: TS 29.522 table 5.14.5.4.2-1, "rid<RID>.atid<A-TID>@<realm>"
   - AfId transport form: TS 29.522 table 5.14.5.4.2-1, "<FQDN>.<Ua* id>"
   - K_AF as Digest password: base64 per RFC 4648 (TS 24.109 K.2 c)2))
@@ -19,7 +22,7 @@ These are NOT 3GPP test vectors: TS 33.535 V19.0.0 publishes none.
 
 Usage: python3 reference/kdf/gen_vectors.py > shared/akma/testdata/vectors.json
 """
-import base64, hashlib, json, os, re, sys
+import base64, hashlib, json, os, re, sys, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from akma_kdf import enc_str, kdf  # noqa: E402
@@ -27,11 +30,18 @@ from akma_kdf import enc_str, kdf  # noqa: E402
 FC_KAKMA, FC_ATID, FC_KAF = 0x80, 0x81, 0x82
 
 
-def supi_kdf_param(supi: str) -> str:
+def supi_kdf_param(supi: str):
+    """P0 of TS 33.501 A.7.0 and, for a SUPI in NAI format, its realm."""
     m = re.fullmatch(r"imsi-([0-9]{5,15})", supi)
+    if m:
+        return m.group(1), None
+    m = re.fullmatch(r"(nai|gci|gli)-(.+)", supi, flags=re.S)
     if not m:
-        raise ValueError(f"only IMSI-type SUPI supported: {supi!r}")
-    return m.group(1)
+        raise ValueError(f"no KDF parameter for this SUPI: {supi!r}")
+    nai = unicodedata.normalize("NFKC", m.group(2))
+    user, sep, realm = nai.partition("@")
+    assert user and sep and realm and "@" not in realm and realm.count(".") >= 1, nai
+    return nai, realm
 
 
 def home_network_domain(mcc: str, mnc: str) -> str:
@@ -50,10 +60,10 @@ def atid_text(atid: bytes, encoding: str) -> str:
 
 
 def vector(name, note, k_ausf, supi, mcc, mnc, rid, fqdn, ua_star_id):
-    p_supi = supi_kdf_param(supi)
+    p_supi, nai_realm = supi_kdf_param(supi)
     k_akma, s1 = kdf(k_ausf, FC_KAKMA, [enc_str("AKMA"), enc_str(p_supi)])
     a_tid, s2 = kdf(k_ausf, FC_ATID, [enc_str("A-TID"), enc_str(p_supi)])
-    realm = home_network_domain(mcc, mnc)
+    realm = nai_realm if nai_realm is not None else home_network_domain(mcc, mnc)
     ua = bytes.fromhex(ua_star_id)
     assert len(ua) == 5
     af_id_p0 = enc_str(fqdn) + ua
@@ -115,7 +125,27 @@ def main():
         vector("nfkc-fullwidth", "Fullwidth FQDN characters; NFKC makes it equal to testbed-ue",
                fqdn="ａｆ１.akma.example", ua_star_id="FF00000001", **testbed),
     ]
-    by = {v["name"]: v for v in vectors}
+    # SUPI types other than IMSI (TS 23.003 cl. 2.2A), in a list of their own:
+    # the self-test of the UE reads "vectors" as IMSI SUPIs.
+    nai_kausf = seed("supi-nai")
+    supi_type_vectors = [
+        vector("supi-nai", "Network specific identifier (TS 23.003 cl. 28.7.2), realm of the NAI as home network",
+               nai_kausf, "nai-akma-user-0001@operator.com", None, None, "0000",
+               "af1.akma.example", "FF00000001"),
+        vector("supi-gci", "Global Cable Identifier, TS 23.003 cl. 28.15.2 EXAMPLE 1",
+               seed("supi-gci"), "gci-00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org", None, None, "0",
+               "af1.akma.example", "FF00000001"),
+        vector("supi-gli", "Global Line Identifier, base64 of the line ID (TS 23.003 cl. 28.16.4)",
+               seed("supi-gli"), "gli-" + base64.b64encode(b"line-0001").decode() + "@operator.com", None, None, "0",
+               "af1.akma.example", "FF00000001"),
+        vector("supi-nai-nfkc", "Fullwidth username; NFKC (TS 33.220 B.2.1.2) makes it equal to supi-nai",
+               nai_kausf, "nai-ａｋｍａ-user-0001@operator.com", None, None, "0000",
+               "af1.akma.example", "FF00000001"),
+        vector("supi-nai-as-gci", "The NAI of supi-gci as a network specific identifier: the type is not in the KDF",
+               seed("supi-gci"), "nai-00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org", None, None, "0",
+               "af1.akma.example", "FF00000001"),
+    ]
+    by = {v["name"]: v for v in vectors + supi_type_vectors}
 
     # Counterexamples: what silently goes wrong if the SBI forms are fed to the KDF.
     tb = by["testbed-ue"]
@@ -129,14 +159,25 @@ def main():
          "wrong_input": tb["af_id_transport"], "k_af": wrong_k_af.hex(),
          "note": "AfId transport string used as P0; differs from the correct k_af"},
     ]
+    nv = by["supi-nai"]
+    wrong_nai_k_akma, _ = kdf(nai_kausf, FC_KAKMA, [enc_str("AKMA"), enc_str(nv["supi"])])
+    counterexamples.append(
+        {"name": "supi-with-nai-prefix", "vector": "supi-nai",
+         "wrong_input": nv["supi"], "k_akma": wrong_nai_k_akma.hex(),
+         "note": "SBI SUPI used as P1; differs from the correct k_akma. It is itself a valid NAI, so no check can refuse it"})
     assert counterexamples[0]["k_akma"] != tb["k_akma"]
     assert counterexamples[1]["k_af"] != tb["k_af"]
+    assert counterexamples[2]["k_akma"] != nv["k_akma"]
 
     equalities = [
         {"field": "k_af", "a": "nfkc-composed", "b": "nfkc-decomposed", "equal": True},
         {"field": "k_af", "a": "testbed-ue", "b": "nfkc-fullwidth", "equal": True},
         {"field": "k_akma", "a": "testbed-ue", "b": "ua-tls13", "equal": True},
         {"field": "k_af", "a": "testbed-ue", "b": "ua-tls13", "equal": False},
+        {"field": "k_akma", "a": "supi-nai", "b": "supi-nai-nfkc", "equal": True},
+        {"field": "a_kid", "a": "supi-nai", "b": "supi-nai-nfkc", "equal": True},
+        {"field": "k_akma", "a": "supi-gci", "b": "supi-nai-as-gci", "equal": True},
+        {"field": "a_kid", "a": "supi-gci", "b": "supi-nai-as-gci", "equal": True},
     ]
     for e in equalities:
         assert (by[e["a"]][e["field"]] == by[e["b"]][e["field"]]) == e["equal"], e
@@ -152,6 +193,7 @@ def main():
             "af_id_ua_star_case": "uppercase hex on write",
         },
         "vectors": vectors,
+        "supi_type_vectors": supi_type_vectors,
         "equalities": equalities,
         "counterexamples": counterexamples,
     }

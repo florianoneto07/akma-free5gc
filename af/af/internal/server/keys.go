@@ -87,6 +87,9 @@ func (c *keyCache) get(ctx context.Context, id afid.AfID, aKid string, now time.
 	logger.ConsumerLog.Infof("K_AF for A-KID %s and AF_ID %s obtained from %s, expires %s", aKid, ck.afID,
 		source(c.provider), k.Expiry.UTC().Format(time.RFC3339))
 	logger.ConsumerLog.Debugf("K_AF for A-KID %s belongs to %s", aKid, k.Supi)
+	if k.Gpsi != "" {
+		logger.ConsumerLog.Infof("GPSI of A-KID %s for AF_ID %s: %s", aKid, ck.afID, k.Gpsi)
+	}
 	c.mu.Lock()
 	c.m[ck] = k
 	c.mu.Unlock()

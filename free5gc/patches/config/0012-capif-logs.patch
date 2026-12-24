@@ -1,0 +1,12 @@
+diff --git a/nefcfg.yaml b/nefcfg.yaml
+index 961dbba..39c8ea9 100644
+--- a/nefcfg.yaml
++++ b/nefcfg.yaml
+@@ -59,6 +59,7 @@ configuration:
+     usageLimit: # revocation of the API invoker authorization by the AEF (TS 23.222 cl. 8.23.1)
+       requests: 20 # 0 turns it off
+       period: 1m
++    invocationLogs: true # Log_API_Invocation at the CCF (TS 29.222 cl. 5.8)
+ 
+ logger: # log output setting
+   enable: true # true or false

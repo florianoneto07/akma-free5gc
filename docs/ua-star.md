@@ -53,7 +53,7 @@ One resource: `GET /ua/v1/session`.
   {"aKid": "<A-KID>", "kafExpiry": "<RFC 3339>"}
   ```
 
-  `kafExpiry` tells the UE how long the session holds (cl. 4.4.1). The SUPI the AF gets from the AAnF never goes to the UE.
+  `kafExpiry` tells the UE how long the session holds (cl. 4.4.1). The SUPI or GPSI that the AF gets with K_AF never goes to the UE.
 - Another path gives `404`; another method, `405`.
 
 ## 5. Message exchange
@@ -164,11 +164,12 @@ An AF outside the operator network asks the NEF instead ([nef-akma-api.md](nef-a
 
 | Answer of the AAnF or NEF | The AF |
 |---|---|
-| `200` with `AkmaAfKeyData` (`kaf` in hex, `expiry`, and `supi` when it comes from the AAnF) | stores `{A-KID, K_AF, expiry, SUPI}` and goes on with the checks |
+| `200` with `AkmaAfKeyData` (`kaf` in hex, `expiry`, and the identity of the UE: `supi` or `gpsi` from the AAnF, `gpsi` or none from the NEF) | stores the A-KID, K_AF, its expiry and the identity, and goes on with the checks |
 | `403` with `K_AKMA_NOT_PRESENT` | `403`, cause `AKMA_KEY_NOT_AVAILABLE` |
 | `403` without cause (AF outside the policy), another HTTP error, network failure | `503`, cause `AANF_UNAVAILABLE` |
 
-- **Selection of the AAnF.** The URI of the AAnF is configured in the AF (TS 33.535 cl. 6.7, *"locally configured"*). There is no OAuth2 token: the AF reaches the AAnF over mutual TLS, and the AAnF authorizes it by the NF instance ID of its client certificate ([aanf.md](aanf.md), section 4).
+- **Selection of the AAnF.** The AAnFs are configured in the AF, each with the Routing Indicators it serves (TS 33.535 cl. 6.7, *"locally configured"*). The AF asks the one of the Routing Indicator of the A-KID, where every digit counts: `012` is not `12`. The default one, `0`, goes to the first of the list. An A-KID that no AAnF serves is refused without a request. Outside the operator network, the realm of the A-KID chooses the CCF, and with it the NEF, in the same way.
+- **Authorization.** There is no OAuth2 token: the AF reaches the AAnF over mutual TLS, and the AAnF authorizes it by the NF instance ID of its client certificate ([aanf.md](aanf.md), section 4).
 - **Active context.** The stored K_AF holds until `expiry`, and the AF never uses it after that (cl. 4.4.0: maximum lifetime). K_AF stays in memory and never shows in a log.
 
 ## 7. Expiry of K_AF
@@ -192,7 +193,7 @@ Ua\* is application specific (cl. 4.4.1), so the error format is this protocol's
 |---|---|---|
 | `400` | `INVALID_REQUEST` | a Digest parameter missing, malformed or not supported; `uri` different from the target; invalid A-KID |
 | `401` | — (challenge) | no `Authorization`; `realm`, nonce, `nc` or `response` do not match |
-| `403` | `AKMA_KEY_NOT_AVAILABLE` | the AAnF has no K_AKMA for the A-KID. TS 33.535 B.1.2.2 step 6: an error **without** the `realm` of the challenge. The UE may try with its latest A-KID (cl. 6.2.1 step 9) |
+| `403` | `AKMA_KEY_NOT_AVAILABLE` | the AAnF has no K_AKMA for the A-KID, or the configuration of the AF has no AAnF, or CCF, for it. TS 33.535 B.1.2.2 step 6: an error **without** the `realm` of the challenge. The UE may try with its latest A-KID (cl. 6.2.1 step 9) |
 | `403` | `KAF_EXPIRED` | K_AF expired, with the `reject` policy |
 | `404`, `405` | `NOT_FOUND`, `METHOD_NOT_ALLOWED` | another path or method |
 | `421` | `MISDIRECTED_REQUEST` | `Host` with another name |
@@ -231,9 +232,13 @@ The profiles of TS 24.109 Annex K, with the Ua\* identifiers of TS 33.220 H.3, d
 | `qop` | `[auth]` | `auth-int` optional |
 | `nonceLifetime` | `300s` | |
 | `kafExpiry` | `refetch` | or `reject` |
-| `aanfUri` | `https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010` | TS 33.535 cl. 6.7, local configuration |
+| `aanfList[].uri` | `https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010` | TS 33.535 cl. 6.7, local configuration; with `https`, the FQDN of the AAnF |
+| `aanfList[].routingIndicators` | `["0000"]` | the Routing Indicators of that AAnF, quoted |
+| `aanfList[].nfInstanceId` | the UUID of the AAnF | optional: `dstinst` of `3gpp-Sbi-NF-Peer-Info` |
+| `nfInstanceId` | the UUID of the AF | the one of its certificate |
+| `gpsiSupport` | `false` | `true`: the AF supports `AKMA_GPSI_Support`, and may get the GPSI in place of the SUPI ([aanf.md](aanf.md), section 11) |
 | `sbiTls` | `certificate`, `key`, `ca` | the client certificate of the AF and the CA of the operator ([sbi-tls.md](sbi-tls.md)) |
-| `capif` | | AF outside the operator network, an API invoker of CAPIF, in place of `aanfUri` ([capif.md](capif.md)) |
+| `capif` | | AF outside the operator network, an API invoker of CAPIF, in place of `aanfList` ([capif.md](capif.md)) |
 | `anonymous` | `false` | `true`: anonymous user access (TS 33.535 cl. 6.2.2) |
 | `clockOffset` | | test only: shifts the clock of the AF |
 

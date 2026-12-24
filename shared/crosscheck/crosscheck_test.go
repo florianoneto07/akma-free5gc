@@ -50,12 +50,16 @@ func TestAgainstUeauth(t *testing.T) {
 		t.Fatal(err)
 	}
 	var f struct {
-		Vectors []vector `json:"vectors"`
+		Vectors         []vector `json:"vectors"`
+		SupiTypeVectors []vector `json:"supi_type_vectors"`
 	}
 	if err := json.Unmarshal(raw, &f); err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range f.Vectors {
+	if len(f.SupiTypeVectors) == 0 {
+		t.Fatal("no vectors of the SUPI types other than IMSI")
+	}
+	for _, v := range append(f.Vectors, f.SupiTypeVectors...) {
 		t.Run(v.Name, func(t *testing.T) {
 			kAusf, _ := codec.ParseHexKey(v.KAusf)
 			p, err := supi.FromSBI(v.Supi)

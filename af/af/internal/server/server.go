@@ -185,6 +185,10 @@ func (s *Server) digest(w http.ResponseWriter, r *http.Request, id afid.AfID) {
 	// 9. K_AF (TS 33.535 cl. 6.2.1 steps 2 and 9; B.1.2.2 step 6).
 	key, err := s.keys.get(r.Context(), id, aKid, now)
 	switch {
+	case errors.Is(err, aanf.ErrNotServed):
+		logger.UaLog.Infof("A-KID %s refused without a request for its K_AF: %v", aKid, err)
+		writeError(w, http.StatusForbidden, CauseAkmaKeyNotAvailable)
+		return
 	case errors.Is(err, aanf.ErrKeyNotAvailable):
 		logger.UaLog.Infof("No K_AKMA at the AAnF for A-KID %s: access rejected", aKid)
 		writeError(w, http.StatusForbidden, CauseAkmaKeyNotAvailable)

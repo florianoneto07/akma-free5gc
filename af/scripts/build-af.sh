@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Build the AF and the Ua* client.
+# Build the AF, the Ua* client and the revocation service of the CA of the
+# certificate of the AF.
 #
 # Usage: af/scripts/build-af.sh
-#   Output: af/build/bin/af and af/build/bin/uaclient (static binaries).
-#   Prepares the patched free5gc/openapi first when it is missing or lacks
-#   the TLS of the SBI: the AF uses its Naanf_AKMA client and sbitls.
+#   Output: af/build/bin/af, af/build/bin/uaclient and af/build/bin/crl
+#   (static binaries). crl is free5gc/crl, the service of the operator CA too;
+#   here, with af/config/crlcfg.yaml, the one of the CA of make-test-ca.sh.
+#   Prepares the patched free5gc/openapi first when it is missing or older
+#   than its patches: the AF uses its Naanf_AKMA client and sbitls.
 #
-#   With the wolfSSL library of af/scripts/build-wolfssl.sh, both binaries
+#   With the wolfSSL library of af/scripts/build-wolfssl.sh, af and uaclient
 #   have the PSK profiles (psk-tls13, psk-tls12, psk-dtls13, psk-dtls12) and,
 #   linked with wolfSSL, are licensed under the GNU General Public License
 #   v3.0. Without it, or with AF_WOLFSSL=no, they have the other profiles
@@ -20,7 +23,7 @@ lib="$here/build/wolfssl/install/lib/libwolfssl.a"
 command -v go >/dev/null || { echo "go not found in PATH" >&2; exit 1; }
 
 if [ ! -f "$repo/free5gc/build/openapi/aanf/AKMA/client.go" ] ||
-    [ ! -f "$repo/free5gc/build/openapi/sbitls/sbitls.go" ]; then
+    ! grep -q '^func NewCrlCheckerWith(' "$repo/free5gc/build/openapi/sbitls/crl.go" 2>/dev/null; then
     "$repo/free5gc/scripts/prepare-openapi.sh"
 fi
 
@@ -40,4 +43,5 @@ else
 fi
 go build -trimpath "${flags[@]}" -o "$here/build/bin/af" ./af/cmd/af
 go build -trimpath "${flags[@]}" -o "$here/build/bin/uaclient" ./ue/uaclient/cmd/uaclient
-echo "built $here/build/bin/af and $here/build/bin/uaclient $with"
+(cd "$repo/free5gc/crl" && CGO_ENABLED=0 go build -trimpath -o "$here/build/bin/crl" .)
+echo "built $here/build/bin/af and $here/build/bin/uaclient $with, and $here/build/bin/crl"

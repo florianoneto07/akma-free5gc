@@ -29,6 +29,11 @@ const (
 	AanfAkmaResUriPrefix          = "/naanf-akma/v1"
 	// AanfApiFullVersion is the version of TS29535_Naanf_AKMA.yaml implemented.
 	AanfApiFullVersion = "1.2.0"
+	// AanfSupportedFeatures are the optional features of TS 29.535
+	// table 5.1.8-1 that the AAnF supports, as a SupportedFeatures string
+	// (TS 29.571): feature 1, AKMA_GPSI_Support. RoamingRestriction,
+	// feature 2, is not supported.
+	AanfSupportedFeatures = "1"
 	// AanfDefaultKafLifetime is used when akma.kafLifetime is not configured.
 	// The lifetime of K_AF is operator policy (TS 33.535 cl. 4.4.0, 5.2).
 	AanfDefaultKafLifetime = time.Hour
@@ -108,11 +113,21 @@ type Akma struct {
 
 // AuthorizedAf binds an AF identifier to the NF instances of the AF, the ones
 // of their client certificates (TS 33.501 cl. 13.1.0), so that an AF cannot
-// request the K_AF of another AF_ID.
+// request the K_AF of another AF_ID. UeId is the identity of the UE that the
+// AAnF gives to the AF (TS 33.535 cl. 6.2.1 step 8): UeIdSupi, the default,
+// or UeIdGpsi, the GPSI from the UDM (steps 3 and 4), sent with the
+// AKMA_GPSI_Support feature (TS 29.535 table 5.1.8-1) and never with the SUPI.
 type AuthorizedAf struct {
 	AfId          string   `yaml:"afId" valid:"required"`
 	NfInstanceIds []string `yaml:"nfInstanceIds" valid:"required"`
+	UeId          string   `yaml:"ueId,omitempty" valid:"optional"`
 }
+
+// The values of AuthorizedAf.UeId.
+const (
+	UeIdSupi = "supi"
+	UeIdGpsi = "gpsi"
+)
 
 // AuthorizedNef binds the NF instances of a NEF, the ones of their client
 // certificates, to the AF_IDs of the external AFs whose K_AF the NEF may
@@ -197,6 +212,9 @@ func (a *Akma) validate() error {
 		}
 		if len(af.NfInstanceIds) == 0 {
 			return fmt.Errorf("akma.authorizedAfs[%d]: at least one NF instance ID is required", i)
+		}
+		if af.UeId != "" && af.UeId != UeIdSupi && af.UeId != UeIdGpsi {
+			return fmt.Errorf("invalid akma.authorizedAfs[%d].ueId: %q or %q", i, UeIdSupi, UeIdGpsi)
 		}
 		for j, id := range af.NfInstanceIds {
 			if err := uuid.Validate(id); err != nil {

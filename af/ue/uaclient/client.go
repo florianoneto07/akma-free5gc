@@ -77,8 +77,12 @@ type Config struct {
 	AKID     string
 	KAf      kdf.Key
 	// TLS makes the session run over HTTPS (TS 24.109 K.2 a)); nil: HTTP,
-	// the simplified Ua*.
+	// the simplified Ua*. The session adds the check of the revocation of the
+	// certificate of the AF (TS 33.222 cl. 5.3.1.0).
 	TLS *tls.Config
+	// Logf takes the lines of the check of the revocation: the OCSP response
+	// of the AF and the CRL that was fetched. Nil: no log.
+	Logf func(format string, args ...any)
 	// Reconnect opens a new connection for each request; with TLS, it
 	// offers the session of the previous one.
 	Reconnect bool
@@ -88,7 +92,9 @@ type Config struct {
 	// of the PDU session (uesimtun0), so that the request goes through the
 	// user plane. Empty: chosen by the system.
 	LocalAddr string
-	HTTP      *http.Client
+	// HTTP, when not nil, is the client of the session, in place of the one of
+	// TLS and LocalAddr.
+	HTTP *http.Client
 }
 
 // Result is a successful Application Session Establishment Response.
@@ -138,7 +144,10 @@ func NewSession(cfg Config) (*Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		tr := &http.Transport{DialContext: dialer.DialContext, TLSClientConfig: cfg.TLS}
+		tr := &http.Transport{DialContext: dialer.DialContext}
+		if cfg.TLS != nil {
+			tr.TLSClientConfig = checkRevocation(cfg.TLS, dialer, cfg.Logf)
+		}
 		cfg.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: tr}
 	}
 	if !strings.HasPrefix(cfg.Path, "/") {

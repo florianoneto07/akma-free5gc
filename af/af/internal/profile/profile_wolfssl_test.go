@@ -130,7 +130,7 @@ func TestPSKExpiry(t *testing.T) {
 
 func TestStartErrors(t *testing.T) {
 	c := config.Config{Configuration: config.Configuration{
-		FQDN: fqdn, AanfURI: "http://127.0.0.1:1",
+		FQDN: fqdn, AanfList: testAanfList,
 		Profiles: []config.Profile{{Type: akmatls.ProfileDigestTLS, Listen: "127.0.0.1:0", Certificate: "none.pem",
 			Key: "none.key"}},
 	}}

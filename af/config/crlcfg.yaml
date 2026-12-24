@@ -1,0 +1,19 @@
+info:
+  version: 1.1.0
+  description: Revocation service of the CA of K.2 (CRL, OCSP and LDAP)
+
+configuration:
+  bindingIPv4: 192.168.16.129 # the AF host, reachable from the UE over the PDU session
+  port: 8030 # HTTP: the CRL and the OCSP responder (/ocsp)
+  ldapPort: 8389 # LDAPv3, read only, without TLS; 0 turns it off
+  directory: build/crl # the CRL, served as /akma-ca.crl
+  cas:
+    - name: akma-ca
+      certificate: build/cert/ca.pem
+      responder: build/cert/ca-ocsp.pem
+      responderKey: build/cert/ca-ocsp.key
+
+logger:
+  enable: true
+  level: info
+  reportCaller: false

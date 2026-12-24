@@ -1,0 +1,518 @@
+diff --git a/internal/context/capif.go b/internal/context/capif.go
+index 71f4a7f..944be20 100644
+--- a/internal/context/capif.go
++++ b/internal/context/capif.go
+@@ -5,6 +5,7 @@ import (
+ 	"crypto/elliptic"
+ 	"crypto/sha256"
+ 	"crypto/x509"
++	"encoding/asn1"
+ 	"encoding/base64"
+ 	"encoding/pem"
+ 	"errors"
+@@ -13,9 +14,15 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/free5gc/nef/internal/logger"
+ 	"github.com/free5gc/nef/pkg/factory"
++	"github.com/free5gc/openapi/sbitls"
+ )
+ 
++// oidOAuthAccessTokenSigning is id-kp-oauthAccessTokenSigning (RFC 9509
++// clause 3), the extended key usage of a certificate that signs access tokens.
++var oidOAuthAccessTokenSigning = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 39}
++
+ // CapifInvoker is what the NEF keeps of an API invoker: the answer of the
+ // CAPIF core function to Obtain_API_Invoker_Info (3GPP TS 29.222
+ // clause 5.6.2.4; TS 23.222 clause 8.16.3 step 2a).
+@@ -40,6 +47,13 @@ type Capif struct {
+ 	// (3GPP TS 33.210 clause 6.3.3.1; RFC 7638).
+ 	TokenKey *ecdsa.PublicKey
+ 	TokenKid string
++	// TokenX5t is the "x5t#S256" of the certificate of TokenKey (3GPP
++	// TS 33.210 clause 6.3.3.4; RFC 7515 clause 4.1.8), "" without it.
++	TokenX5t string
++
++	tokenCert, tokenIssuer *x509.Certificate
++	tokenCrl               *sbitls.CrlChecker
++	tokenCrlMaxAge         time.Duration
+ 
+ 	invokerInfoLifetime time.Duration
+ 
+@@ -51,18 +65,97 @@ type Capif struct {
+ 	Now func() time.Time
+ }
+ 
+-// NewCapif loads the public key of the access tokens of the CAPIF core
+-// function.
++// NewCapif loads the certificate, or the public key alone, of the access
++// tokens of the CAPIF core function.
+ func NewCapif(cfg *factory.Capif) (*Capif, error) {
+-	key, err := loadES256PublicKey(cfg.TokenPublicKey)
++	lifetime, err := cfg.GetInvokerInfoLifetime()
+ 	if err != nil {
+-		return nil, fmt.Errorf("capif.tokenPublicKey: %w", err)
++		return nil, err
+ 	}
+-	lifetime, err := cfg.GetInvokerInfoLifetime()
++	if cfg.TokenCertificate == "" {
++		key, err := loadES256PublicKey(cfg.TokenPublicKey)
++		if err != nil {
++			return nil, fmt.Errorf("capif.tokenPublicKey: %w", err)
++		}
++		return NewCapifWithKey(key, lifetime)
++	}
++	cert, err := loadCertificate(cfg.TokenCertificate)
++	if err != nil {
++		return nil, fmt.Errorf("capif.tokenCertificate: %w", err)
++	}
++	ca, err := loadCertificate(cfg.InvokerCa)
++	if err != nil {
++		return nil, fmt.Errorf("capif.invokerCa: %w", err)
++	}
++	var crl *sbitls.CrlChecker
++	if cfg.InvokerCrl {
++		crl = sbitls.NewCrlChecker(logger.CapifLog)
++	}
++	maxAge, err := cfg.GetInvokerCrlMaxAge()
++	if err != nil {
++		return nil, err
++	}
++	c, err := NewCapifWithCertificate(cert, ca, crl, maxAge, lifetime)
++	if err != nil {
++		return nil, fmt.Errorf("capif.tokenCertificate: %w", err)
++	}
++	return c, nil
++}
++
++// NewCapifWithCertificate builds the state with the certificate of the access
++// tokens, issued by ca. It has to certify an ECDSA P-256 key, with the key
++// usage digitalSignature and id-kp-oauthAccessTokenSigning (3GPP TS 33.310
++// table 6.1.3c.3-2; RFC 9509 clause 3: the certificate of an issuer of access
++// tokens). With crl, its CRL is checked for every token, kept at most
++// crlMaxAge (0: until its nextUpdate).
++func NewCapifWithCertificate(cert, ca *x509.Certificate, crl *sbitls.CrlChecker, crlMaxAge,
++	invokerInfoLifetime time.Duration,
++) (*Capif, error) {
++	key, ok := cert.PublicKey.(*ecdsa.PublicKey)
++	if !ok || key.Curve != elliptic.P256() {
++		return nil, errors.New("an ECDSA P-256 key is required (ES256)")
++	}
++	if err := cert.CheckSignatureFrom(ca); err != nil {
++		return nil, fmt.Errorf("not issued by the CA of the CAPIF core function: %w", err)
++	}
++	if cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
++		return nil, errors.New("no key usage digitalSignature")
++	}
++	signing := false
++	for _, oid := range cert.UnknownExtKeyUsage {
++		signing = signing || oid.Equal(oidOAuthAccessTokenSigning)
++	}
++	if !signing {
++		return nil, errors.New("no extended key usage id-kp-oauthAccessTokenSigning (RFC 9509)")
++	}
++	c, err := NewCapifWithKey(key, invokerInfoLifetime)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return NewCapifWithKey(key, lifetime)
++	sum := sha256.Sum256(cert.Raw)
++	c.TokenX5t = base64.RawURLEncoding.EncodeToString(sum[:])
++	c.tokenCert, c.tokenIssuer = cert, ca
++	c.tokenCrl, c.tokenCrlMaxAge = crl, crlMaxAge
++	return c, nil
++}
++
++// CheckTokenCertificate checks, for a token, that the certificate of the
++// access tokens is valid now and, with the CRL, not revoked (3GPP TS 33.310
++// clause 6.3.1). Without a certificate there is nothing to check.
++func (c *Capif) CheckTokenCertificate() error {
++	if c.tokenCert == nil {
++		return nil
++	}
++	now := c.Now()
++	if now.Before(c.tokenCert.NotBefore) || now.After(c.tokenCert.NotAfter) {
++		return errors.New("the certificate of the access tokens is not valid now")
++	}
++	if c.tokenCrl != nil {
++		if err := c.tokenCrl.Check(c.tokenCert, c.tokenIssuer, c.tokenCrlMaxAge); err != nil {
++			return fmt.Errorf("the certificate of the access tokens: %w", err)
++		}
++	}
++	return nil
+ }
+ 
+ // NewCapifWithKey builds the state with the public key of the access tokens.
+@@ -80,6 +173,19 @@ func NewCapifWithKey(key *ecdsa.PublicKey, invokerInfoLifetime time.Duration) (*
+ 	}, nil
+ }
+ 
++// loadCertificate reads a PEM "CERTIFICATE".
++func loadCertificate(path string) (*x509.Certificate, error) {
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil, err
++	}
++	block, _ := pem.Decode(data)
++	if block == nil || block.Type != "CERTIFICATE" {
++		return nil, errors.New("expected a PEM \"CERTIFICATE\" block")
++	}
++	return x509.ParseCertificate(block.Bytes)
++}
++
+ // loadES256PublicKey reads a PEM "PUBLIC KEY" with an ECDSA P-256 key.
+ func loadES256PublicKey(path string) (*ecdsa.PublicKey, error) {
+ 	data, err := os.ReadFile(path)
+diff --git a/internal/context/capif_test.go b/internal/context/capif_test.go
+index 5956c85..8a0de91 100644
+--- a/internal/context/capif_test.go
++++ b/internal/context/capif_test.go
+@@ -5,15 +5,23 @@ import (
+ 	"crypto/elliptic"
+ 	"crypto/rand"
+ 	"crypto/rsa"
++	"crypto/sha256"
+ 	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
+ 	"encoding/base64"
+ 	"encoding/pem"
++	"math/big"
++	"net/http"
++	"net/http/httptest"
+ 	"os"
+ 	"path/filepath"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/free5gc/nef/pkg/factory"
++	"github.com/free5gc/openapi/sbitls"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+@@ -82,3 +90,117 @@ func TestCapifInvokers(t *testing.T) {
+ 	require.Equal(t, "api-1", capif.TakeApiId())
+ 	require.Empty(t, capif.TakeApiId())
+ }
++
++// tokenPKI is a CA of the CAPIF core function, the certificate of its key of
++// access tokens and a CRL service of the CA.
++type tokenPKI struct {
++	ca, cert *x509.Certificate
++	caKey    *ecdsa.PrivateKey
++	key      *ecdsa.PrivateKey
++	crl      atomic.Value
++	server   *httptest.Server
++}
++
++func newTokenPKI(t *testing.T, eku []asn1.ObjectIdentifier, usage x509.KeyUsage) *tokenPKI {
++	t.Helper()
++	p := &tokenPKI{}
++	var err error
++	p.caKey, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
++	require.NoError(t, err)
++	caTmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{Organization: []string{"AKMA test"}, CommonName: "CCF CA"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &p.caKey.PublicKey, p.caKey)
++	require.NoError(t, err)
++	p.ca, _ = x509.ParseCertificate(der)
++	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = w.Write(p.crl.Load().([]byte))
++	}))
++	t.Cleanup(p.server.Close)
++	p.key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	der, err = x509.CreateCertificate(rand.Reader, &x509.Certificate{
++		SerialNumber: big.NewInt(9), Subject: pkix.Name{Organization: []string{"AKMA test"}, CommonName: "CCF access token signing"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		KeyUsage: usage, UnknownExtKeyUsage: eku, CRLDistributionPoints: []string{p.server.URL + "/ccf-ca.crl"},
++	}, p.ca, &p.key.PublicKey, p.caKey)
++	require.NoError(t, err)
++	p.cert, _ = x509.ParseCertificate(der)
++	p.revoke(t)
++	return p
++}
++
++// revoke publishes a CRL of the CA with the given certificates.
++func (p *tokenPKI) revoke(t *testing.T, certs ...*x509.Certificate) {
++	t.Helper()
++	list := &x509.RevocationList{Number: big.NewInt(time.Now().UnixNano()),
++		ThisUpdate: time.Now().Add(-time.Minute), NextUpdate: time.Now().Add(time.Hour)}
++	for _, c := range certs {
++		list.RevokedCertificateEntries = append(list.RevokedCertificateEntries,
++			x509.RevocationListEntry{SerialNumber: c.SerialNumber, RevocationTime: time.Now()})
++	}
++	der, err := x509.CreateRevocationList(rand.Reader, list, p.ca, p.caKey)
++	require.NoError(t, err)
++	p.crl.Store(der)
++}
++
++var signingEKU = []asn1.ObjectIdentifier{{1, 3, 6, 1, 5, 5, 7, 3, 39}}
++
++// TestCapifWithCertificate checks the certificate of the access tokens of the
++// CAPIF core function (3GPP TS 33.310 table 6.1.3c.3-2; RFC 9509): the key,
++// the issuer, the key usages, the "x5t#S256" and the CRL.
++func TestCapifWithCertificate(t *testing.T) {
++	p := newTokenPKI(t, signingEKU, x509.KeyUsageDigitalSignature)
++	c, err := NewCapifWithCertificate(p.cert, p.ca, sbitls.NewCrlChecker(nil), 20*time.Millisecond, time.Minute)
++	require.NoError(t, err)
++	require.True(t, c.TokenKey.Equal(&p.key.PublicKey))
++	sum := sha256.Sum256(p.cert.Raw)
++	require.Equal(t, base64.RawURLEncoding.EncodeToString(sum[:]), c.TokenX5t)
++	kid, _ := Thumbprint(&p.key.PublicKey)
++	require.Equal(t, kid, c.TokenKid)
++	require.NoError(t, c.CheckTokenCertificate())
++
++	// Revoked: refused once the CRL is fetched again.
++	p.revoke(t, p.cert)
++	time.Sleep(40 * time.Millisecond)
++	require.Error(t, c.CheckTokenCertificate())
++
++	// Out of its validity.
++	fresh, err := NewCapifWithCertificate(p.cert, p.ca, nil, 0, time.Minute)
++	require.NoError(t, err)
++	fresh.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
++	require.Error(t, fresh.CheckTokenCertificate())
++
++	other := newTokenPKI(t, signingEKU, x509.KeyUsageDigitalSignature)
++	_, err = NewCapifWithCertificate(p.cert, other.ca, nil, 0, time.Minute)
++	require.Error(t, err, "another CA")
++	noEKU := newTokenPKI(t, nil, x509.KeyUsageDigitalSignature)
++	_, err = NewCapifWithCertificate(noEKU.cert, noEKU.ca, nil, 0, time.Minute)
++	require.Error(t, err, "no id-kp-oauthAccessTokenSigning")
++	noSign := newTokenPKI(t, signingEKU, x509.KeyUsageKeyAgreement)
++	_, err = NewCapifWithCertificate(noSign.cert, noSign.ca, nil, 0, time.Minute)
++	require.Error(t, err, "no digitalSignature")
++}
++
++// TestNewCapifFromFiles reads the certificate of the tokens and the CA from
++// the configuration.
++func TestNewCapifFromFiles(t *testing.T) {
++	p := newTokenPKI(t, signingEKU, x509.KeyUsageDigitalSignature)
++	dir := t.TempDir()
++	write := func(name string, cert *x509.Certificate) string {
++		path := filepath.Join(dir, name)
++		require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0o600))
++		return path
++	}
++	c, err := NewCapif(&factory.Capif{
++		TokenCertificate: write("ccf-token.pem", p.cert), InvokerCa: write("ccf-ca.pem", p.ca),
++		InvokerCrl: true, InvokerCrlMaxAge: "5s",
++	})
++	require.NoError(t, err)
++	require.NotEmpty(t, c.TokenX5t)
++	require.NoError(t, c.CheckTokenCertificate())
++	_, err = NewCapif(&factory.Capif{TokenCertificate: write("ca-as-token.pem", p.ca), InvokerCa: write("ccf-ca.pem", p.ca)})
++	require.Error(t, err)
++}
+diff --git a/internal/sbi/processor/capif.go b/internal/sbi/processor/capif.go
+index d7f001b..fda5a06 100644
+--- a/internal/sbi/processor/capif.go
++++ b/internal/sbi/processor/capif.go
+@@ -104,8 +104,9 @@ func bearerToken(header string) string {
+ 
+ // capifAuthorize checks an access token of the CAPIF core function
+ // (3GPP TS 29.522 clause 7.2; TS 33.122 clause 6.5.2.3 step 7 and Annex C):
+-// the ES256 signature with the key of the CAPIF core function and its "kid"
+-// (TS 33.210 clause 6.3.3.1), exp, iss and client_id, the scope, and the API
++// the ES256 signature with the key of the CAPIF core function, its "kid"
++// (TS 33.210 clause 6.3.3.1) and "x5t#S256" (clause 6.3.3.4), the
++// certificate of the key, exp, iss and client_id, the scope, and the API
+ // invoker at the CAPIF core function. A token not signed by the CAPIF core
+ // function is not used here.
+ func (p *Processor) capifAuthorize(c *gin.Context, raw string) capifResult {
+@@ -125,6 +126,17 @@ func (p *Processor) capifAuthorize(c *gin.Context, raw string) capifResult {
+ 				return nil, errors.New("unknown kid")
+ 			}
+ 		}
++		// TS 33.210 clause 6.3.3.4: "x5t#S256" names the certificate of the
++		// key; with that certificate configured, another value is refused.
++		if v, ok := t.Header["x5t#S256"]; ok && capif.TokenX5t != "" {
++			if x5t, _ := v.(string); x5t != capif.TokenX5t {
++				return nil, errors.New("unknown x5t#S256")
++			}
++		}
++		if err := capif.CheckTokenCertificate(); err != nil {
++			logger.CapifLog.Warnf("Access token not checked: %v", err)
++			return nil, err
++		}
+ 		return capif.TokenKey, nil
+ 	}); err != nil {
+ 		return capifNotUsed
+diff --git a/internal/sbi/processor/capif_test.go b/internal/sbi/processor/capif_test.go
+index 62ba9ee..914dfcc 100644
+--- a/internal/sbi/processor/capif_test.go
++++ b/internal/sbi/processor/capif_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
++	"encoding/asn1"
+ 	"encoding/json"
+ 	"encoding/pem"
+ 	"errors"
+@@ -51,6 +52,44 @@ func setCapif(t *testing.T, allowNrfTokens bool) *ecdsa.PrivateKey {
+ 	require.NoError(t, err)
+ 	capif, err := nef_context.NewCapifWithKey(&key.PublicKey, time.Minute)
+ 	require.NoError(t, err)
++	installCapif(t, capif, allowNrfTokens)
++	return key
++}
++
++// setCapifWithCertificate is setCapif with the certificate of the key of the
++// access tokens, from a CA of the CAPIF core function, and returns the key
++// and the "x5t#S256" of the certificate.
++func setCapifWithCertificate(t *testing.T, allowNrfTokens bool) (*ecdsa.PrivateKey, string) {
++	t.Helper()
++	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
++	require.NoError(t, err)
++	caTmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{Organization: []string{"AKMA test"}, CommonName: "CCF CA"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
++	require.NoError(t, err)
++	ca, _ := x509.ParseCertificate(der)
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	der, err = x509.CreateCertificate(rand.Reader, &x509.Certificate{
++		SerialNumber: big.NewInt(2), Subject: pkix.Name{Organization: []string{"AKMA test"}, CommonName: "CCF access token signing"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		KeyUsage: x509.KeyUsageDigitalSignature, UnknownExtKeyUsage: []asn1.ObjectIdentifier{{1, 3, 6, 1, 5, 5, 7, 3, 39}},
++	}, ca, &key.PublicKey, caKey)
++	require.NoError(t, err)
++	cert, _ := x509.ParseCertificate(der)
++	capif, err := nef_context.NewCapifWithCertificate(cert, ca, nil, 0, time.Minute)
++	require.NoError(t, err)
++	installCapif(t, capif, allowNrfTokens)
++	return key, capif.TokenX5t
++}
++
++// installCapif puts capif in the NEF, with the AKMA policy of akmaAfId and
++// capifOtherAfId at akmaAfAddr.
++func installCapif(t *testing.T, capif *nef_context.Capif, allowNrfTokens bool) {
++	t.Helper()
+ 	policy, err := nef_context.NewAkmaAfPolicy([]factory.AkmaAuthorizedAf{
+ 		{AfId: akmaAfId, SourceAddresses: []string{akmaAfAddr}},
+ 		{AfId: capifOtherAfId, SourceAddresses: []string{akmaAfAddr}},
+@@ -69,7 +108,6 @@ func setCapif(t *testing.T, allowNrfTokens bool) *ecdsa.PrivateKey {
+ 		nefApp.Config().Configuration.Capif = nil
+ 		nefApp.Context().Capif = nil
+ 	})
+-	return key
+ }
+ 
+ func capifClaims() models.CapifAccessTokenClaims {
+@@ -295,6 +333,32 @@ func TestCapifAccessToken(t *testing.T) {
+ 	requireRefused(t, "data of the API invoker asked again", w, c, nrf, http.StatusUnauthorized, capifInvalidHdr)
+ }
+ 
++// TestCapifTokenX5t covers the "x5t#S256" of the access tokens with the
++// certificate of their key (3GPP TS 33.210 clause 6.3.3.4; RFC 7515
++// clause 4.1.8): the value of the certificate is accepted, and so is a token
++// with its "kid" alone; another value makes it a token that is not of the
++// CAPIF core function.
++func TestCapifTokenX5t(t *testing.T) {
++	key, x5t := setCapifWithCertificate(t, true)
++	initCCFInvokerInfoStub(capifInvokerId, http.StatusOK, akmaAfId)
++	for name, header := range map[string]map[string]any{
++		"x5t#S256 of the certificate": {"x5t#S256": x5t},
++		"kid alone":                   nil,
++	} {
++		_, c, nrf := akmaAuthorize("Bearer " + capifToken(t, key, header, capifClaims()))
++		require.False(t, c.IsAborted(), name)
++		require.False(t, nrf, name)
++	}
++	other := "Bearer " + capifToken(t, key, map[string]any{"x5t#S256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}, capifClaims())
++	_, c, nrf := akmaAuthorize(other)
++	require.True(t, nrf, "another x5t#S256 goes to the check of the NRF")
++	require.False(t, c.IsAborted())
++
++	setCapifWithCertificate(t, false)
++	w, c, nrf := akmaAuthorize(other)
++	requireRefused(t, "another x5t#S256 without the tokens of the NRF", w, c, nrf, http.StatusUnauthorized, capifInvalidHdr)
++}
++
+ // TestCapifTokenOfTheCertificate covers the binding of the access token to the
+ // client certificate on CAPIF-2e: the CN of the certificate is the API invoker
+ // of the token (3GPP TS 33.122 clause 6.5.2.3 step 5; TS 33.501 clause
+diff --git a/pkg/factory/capif_test.go b/pkg/factory/capif_test.go
+index 0602582..43e0c88 100644
+--- a/pkg/factory/capif_test.go
++++ b/pkg/factory/capif_test.go
+@@ -51,9 +51,13 @@ func TestCapifConfig(t *testing.T) {
+ 		"interface without port":       func(c *Capif) { c.Interface.Port = 0 },
+ 		"no interface":                 func(c *Capif) { c.Interface = nil },
+ 		"no tokenPublicKey":            func(c *Capif) { c.TokenPublicKey = "" },
+-		"lifetime 500ms":               func(c *Capif) { c.InvokerInfoLifetime = "500ms" },
+-		"CRL max age of 0":             func(c *Capif) { c.InvokerCrlMaxAge = "0s" },
+-		"CRL max age in days":          func(c *Capif) { c.InvokerCrlMaxAge = "1d" },
++		"both token keys":              func(c *Capif) { c.TokenCertificate = "cert/ccf-token.pem" },
++		"tokenCertificate, no invokerCa": func(c *Capif) {
++			c.TokenPublicKey, c.TokenCertificate, c.InvokerCa = "", "cert/ccf-token.pem", ""
++		},
++		"lifetime 500ms":      func(c *Capif) { c.InvokerInfoLifetime = "500ms" },
++		"CRL max age of 0":    func(c *Capif) { c.InvokerCrlMaxAge = "0s" },
++		"CRL max age in days": func(c *Capif) { c.InvokerCrlMaxAge = "1d" },
+ 	} {
+ 		cfg := capifConfig(ServiceAkma)
+ 		change(cfg.Configuration.Capif)
+@@ -61,6 +65,15 @@ func TestCapifConfig(t *testing.T) {
+ 		require.Error(t, err, name)
+ 	}
+ 
++	// The certificate of the tokens in place of the public key, with the CA
++	// of the CAPIF core function.
++	cfg := capifConfig(ServiceAkma)
++	cfg.Configuration.Capif.TokenPublicKey = ""
++	cfg.Configuration.Capif.TokenCertificate = "cert/ccf-token.pem"
++	cfg.Configuration.Capif.InvokerCa = "cert/ccf-ca.pem"
++	_, err = cfg.Validate()
++	require.NoError(t, err)
++
+ 	// The NEF publishes the AKMA API: it has to be served.
+ 	_, err = capifConfig(ServiceNefOam).Validate()
+ 	require.Error(t, err)
+diff --git a/pkg/factory/config.go b/pkg/factory/config.go
+index 2d78c68..acf170f 100644
+--- a/pkg/factory/config.go
++++ b/pkg/factory/config.go
+@@ -146,10 +146,15 @@ type Capif struct {
+ 	CcfUri string `yaml:"ccfUri" valid:"required"`
+ 	ApfId  string `yaml:"apfId" valid:"required"`
+ 	AefId  string `yaml:"aefId" valid:"required"`
+-	// TokenPublicKey is the PEM file of the ECDSA P-256 public key with which
+-	// the CAPIF core function signs the access tokens (ES256, 3GPP TS 33.210
+-	// clause 6.3.3.1).
+-	TokenPublicKey string `yaml:"tokenPublicKey" valid:"required"`
++	// TokenCertificate is the PEM file of the certificate of the key with
++	// which the CAPIF core function signs the access tokens (ES256, 3GPP
++	// TS 33.210 clause 6.3.3.1), issued by InvokerCa with
++	// id-kp-oauthAccessTokenSigning (RFC 9509): the NEF checks its chain and
++	// CRL and the "x5t#S256" of the tokens (TS 33.210 clause 6.3.3.4).
++	TokenCertificate string `yaml:"tokenCertificate,omitempty" valid:"optional"`
++	// TokenPublicKey is the PEM file of that ECDSA P-256 public key alone,
++	// in place of TokenCertificate: only the "kid" is checked.
++	TokenPublicKey string `yaml:"tokenPublicKey,omitempty" valid:"optional"`
+ 	// Interface is the address at which the AKMA API is published
+ 	// (InterfaceDescription, 3GPP TS 29.222 table 8.2.4.2.3-1).
+ 	Interface *CapifInterface `yaml:"interface" valid:"required"`
+@@ -200,6 +205,12 @@ func (c *Capif) validate() error {
+ 	if c.Interface == nil || c.Interface.Ipv4Addr == "0.0.0.0" || (c.Interface.Ipv4Addr == "") == (c.Interface.Fqdn == "") {
+ 		return errors.New("invalid capif.interface: one address the AFs can reach is required, ipv4Addr or fqdn")
+ 	}
++	if (c.TokenCertificate == "") == (c.TokenPublicKey == "") {
++		return errors.New("invalid capif: one of tokenCertificate and tokenPublicKey is required")
++	}
++	if c.TokenCertificate != "" && c.InvokerCa == "" {
++		return errors.New("invalid capif: tokenCertificate needs invokerCa, the CA of the CAPIF core function")
++	}
+ 	if _, err := c.GetInvokerInfoLifetime(); err != nil {
+ 		return err
+ 	}

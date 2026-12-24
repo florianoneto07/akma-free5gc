@@ -222,9 +222,9 @@ func writeUnauthorized(c *gin.Context, withToken bool, detail string) {
 	util.WriteProblem(c, util.Problem(http.StatusUnauthorized, "", detail))
 }
 
-// isAbsoluteURI tells whether s is an absolute URI with a host, as Uri of
-// TS 29.122 requires for the notification destinations.
-func isAbsoluteURI(s string) bool {
+// isHTTPSURI tells whether s is an absolute https URI with a host: the
+// notifications of the CCF go over TLS (TS 33.122 cl. 6.3.1.1 and 6.6).
+func isHTTPSURI(s string) bool {
 	u, err := url.Parse(s)
-	return err == nil && u.IsAbs() && u.Host != ""
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }

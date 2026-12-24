@@ -93,13 +93,15 @@ func main() {
 				Usage: "derive K_AKMA and A-KID from K_AUSF and register them (AUSF role)",
 				Flags: append([]cli.Flag{
 					aanfFlag,
-					&cli.StringFlag{Name: "supi", Required: true, Usage: "SUPI, SBI form (imsi-...)"},
+					&cli.StringFlag{Name: "supi", Required: true, Usage: "SUPI, SBI form (imsi-..., nai-..., gci-... or gli-...)"},
 					&cli.StringFlag{Name: "k-ausf", Required: true, Usage: "K_AUSF, 64 hexadecimal characters"},
 					&cli.StringFlag{Name: "rid", Required: true, Usage: "Routing Indicator, 1 to 4 digits"},
-					&cli.StringFlag{Name: "mcc", Required: true},
-					&cli.StringFlag{Name: "mnc", Required: true},
+					&cli.StringFlag{Name: "mcc", Usage: "MCC of an IMSI SUPI; a SUPI in NAI format takes the realm of its NAI"},
+					&cli.StringFlag{Name: "mnc", Usage: "MNC of an IMSI SUPI"},
 					// Negative tests: the AAnF must reject these.
-					&cli.StringFlag{Name: "gpsi", Usage: "also send this gpsi (test: AKMA_GPSI_Support is not supported)"},
+					&cli.StringFlag{Name: "gpsi", Usage: "also send this gpsi (test: the registration carries the SUPI only)"},
+					&cli.BoolFlag{Name: "gpsi-only", Usage: "with --gpsi, leave out the supi (test)"},
+					&cli.StringFlag{Name: "supp-feat", Usage: "suppFeat of the request (test)"},
 					&cli.StringFlag{Name: "k-akma", Usage: "send this kAkma instead of the derived one (test)"},
 				}, nrfFlags...),
 				Action: register,
@@ -112,6 +114,7 @@ func main() {
 					&cli.StringFlag{Name: "af-id", Required: true, Usage: "AF_ID \"<FQDN>.<Ua* security protocol id>\""},
 					&cli.StringFlag{Name: "akid", Required: true, Usage: "A-KID"},
 					&cli.BoolFlag{Name: "anon", Usage: "anonymous user access (anonInd)"},
+					&cli.StringFlag{Name: "supp-feat", Usage: "suppFeat of the request; 1 is AKMA_GPSI_Support (TS 29.535 table 5.1.8-1)"},
 				},
 				Action: retrieve,
 			},
@@ -194,8 +197,21 @@ func startTLS(name string) cli.BeforeFunc {
 		if ca == "" {
 			ca = filepath.Join(filepath.Dir(cert), "sba-ca.pem")
 		}
-		return sbitls.Init(sbitls.Config{Certificate: cert, Key: key, CA: ca})
+		return sbitls.Init(sbitls.Config{Certificate: cert, Key: key, CA: ca, Logger: stderrLog{}})
 	}
+}
+
+// stderrLog is the log of the TLS of the tool on the standard error, with its
+// errors: its certificate, the OCSP responses of its certificate and of the
+// server, and the CRLs (TS 33.310 cl. 6.1a, 6.1b and 6.3.1).
+type stderrLog struct{}
+
+func (stderrLog) Infof(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "seed: "+format+"\n", args...)
+}
+
+func (stderrLog) Warnf(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "seed: warning: "+format+"\n", args...)
 }
 
 // profileIdentity is the NF instance ID and the NF type of the temporary
@@ -288,9 +304,14 @@ func register(c *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("--rid: %w", err)
 	}
-	hn, err := akid.NewHomeNetwork(c.String("mcc"), c.String("mnc"))
-	if err != nil {
-		return err
+	// The realm of the A-KID: the Home Network Domain of the MCC and MNC for
+	// an IMSI, the realm of the NAI for the other SUPI types (TS 23.003
+	// cl. 2.2B).
+	var hn akid.HomeNetwork
+	if _, nai := p.Realm(); !nai {
+		if hn, err = akid.NewHomeNetwork(c.String("mcc"), c.String("mnc")); err != nil {
+			return fmt.Errorf("--mcc and --mnc of the IMSI: %w", err)
+		}
 	}
 	kAkma, err := derive.KAkma(kAusf, p)
 	if err != nil {
@@ -311,7 +332,11 @@ func register(c *cli.Context) error {
 	}
 	defer cleanup()
 
-	info := models.AkmaKeyInfo{Supi: c.String("supi"), AKId: aKId, KAkma: codec.HexKey(kAkma), Gpsi: c.String("gpsi")}
+	info := models.AkmaKeyInfo{Supi: c.String("supi"), AKId: aKId, KAkma: codec.HexKey(kAkma), Gpsi: c.String("gpsi"),
+		SuppFeat: c.String("supp-feat")}
+	if c.Bool("gpsi-only") {
+		info.Supi = ""
+	}
 	if c.IsSet("k-akma") {
 		info.KAkma = c.String("k-akma")
 	}
@@ -332,7 +357,7 @@ func retrieve(c *cli.Context) error {
 	}
 	req := &Naanf_AKMA.GetAKMAAPPKeyMaterialRequest{}
 	req.SetAkmaAfKeyRequest(models.AkmaAfKeyRequest{
-		AfId: af.Transport(), AKId: c.String("akid"), AnonInd: c.Bool("anon"),
+		AfId: af.Transport(), AKId: c.String("akid"), AnonInd: c.Bool("anon"), SuppFeat: c.String("supp-feat"),
 	})
 	rsp, err := akmaClient(c.String("aanf")).RetrieveTheAKMAApplicationKeyMaterialCollectionApi.
 		GetAKMAAPPKeyMaterial(context.Background(), req)
@@ -355,6 +380,12 @@ func retrieve(c *cli.Context) error {
 	}
 	if d.Supi != "" {
 		fmt.Println("supi:", d.Supi)
+	}
+	if d.Gpsi != "" {
+		fmt.Println("gpsi:", d.Gpsi)
+	}
+	if d.SuppFeat != "" {
+		fmt.Println("suppFeat:", d.SuppFeat)
 	}
 	return nil
 }

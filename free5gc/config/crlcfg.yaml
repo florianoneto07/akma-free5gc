@@ -1,11 +1,21 @@
 info:
-  version: 1.0.0
-  description: CRL service local configuration
+  version: 1.1.0
+  description: Revocation service local configuration (CRL, OCSP and LDAP)
 
 configuration:
-  bindingIPv4: 192.168.16.130 # reachable from the AF host; the CRL distribution point of the certificates
-  port: 8030 # not used by free5GC, the AAnF or the CCF
-  directory: cert/crl # sba-ca.crl, by make-sba-certs.sh, and ccf-ca.crl, by the CCF
+  bindingIPv4: 192.168.16.130 # reachable from the AF host; the CRL distribution point and the OCSP responder of the certificates
+  port: 8030 # HTTP: the CRLs and the OCSP responder (/ocsp); not used by free5GC, the AAnF or the CCF
+  ldapPort: 8389 # LDAPv3, read only, without TLS; 0 turns it off
+  directory: cert/crl # the CRLs, served as /<name>.crl: sba-ca.crl, by make-sba-certs.sh, and ccf-ca.crl, by the CCF
+  cas: # the CAs of the OCSP responder (RFC 6960), with the status from their CRLs, and of the directory (RFC 4523)
+    - name: sba-ca # its CRL is <directory>/sba-ca.crl
+      certificate: cert/sba/sba-ca.pem
+      responder: cert/sba/sba-ocsp.pem # issued by the CA, with id-kp-OCSPSigning (make-sba-certs.sh)
+      responderKey: cert/sba/sba-ocsp.key
+    - name: ccf-ca
+      certificate: cert/ccf-ca.pem
+      responder: cert/ccf-ocsp.pem # make-capif-certs.sh
+      responderKey: cert/ccf-ocsp.key
 
 logger: # log output setting
   enable: true # true or false

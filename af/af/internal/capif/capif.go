@@ -9,6 +9,7 @@
 package capif
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -22,7 +23,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/config"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/logger"
@@ -58,15 +62,28 @@ type Invoker struct {
 	cfg  config.Capif
 	info string
 	pool *x509.CertPool
+	cas  []*x509.Certificate // of pool: the issuers of the certificates of the API invoker
 	crl  *sbitls.CrlChecker
 
 	mu      sync.Mutex
 	st      *state
 	ccf     *http.Client
+	aef     *http.Client // CAPIF-2e with https, nil with http
 	apiRoot string
 	aefID   string
+	apiID   string
 	token   string
 	expiry  time.Time
+	// revoked are the service APIs whose authorization the CAPIF core
+	// function revoked, with the cause.
+	revoked map[revokedAPI]models.CapifCause
+
+	// stapler has the certificate of the API invoker with its OCSP response,
+	// for the server of the notifications and the clients of CAPIF-1e and
+	// CAPIF-2e: one fetch of the response for the certificate.
+	stapler    atomic.Pointer[sbitls.Stapler]
+	notify     *http.Server
+	notifyAddr string
 
 	// now returns the current time; tests replace it.
 	now func() time.Time
@@ -82,11 +99,17 @@ func Start(ctx context.Context, cfg config.Capif, info string) (*Invoker, error)
 	if err != nil {
 		return nil, fmt.Errorf("ccfCa: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
+	cas := parseCertificates(ca)
+	if len(cas) == 0 {
 		return nil, fmt.Errorf("ccfCa: no PEM certificate in %s", cfg.CcfCA)
 	}
-	i := &Invoker{cfg: cfg, info: info, pool: pool, crl: sbitls.NewCrlChecker(logger.CapifLog), now: time.Now}
+	pool := x509.NewCertPool()
+	for _, c := range cas {
+		pool.AddCert(c)
+	}
+	i := &Invoker{
+		cfg: cfg, info: info, pool: pool, cas: cas, crl: sbitls.NewCrlChecker(logger.CapifLog), now: time.Now,
+	}
 	st, err := loadState(cfg.State)
 	if err != nil {
 		return nil, err
@@ -94,6 +117,15 @@ func Start(ctx context.Context, cfg config.Capif, info string) (*Invoker, error)
 	if st != nil && st.CcfURI != cfg.CcfURI {
 		logger.CapifLog.Infof("State of the CCF %s set aside: the CCF is now %s", st.CcfURI, cfg.CcfURI)
 		st = nil
+	}
+	// The certificate of the API invoker also serves the notifications of
+	// the CAPIF core function (TS 33.310 cl. 6.1.3a).
+	if st != nil {
+		if err := servesNotifications(st, cfg.NotificationDestination); err != nil {
+			logger.CapifLog.Warnf("State of API invoker %s set aside: %v, for the notifications at %s; "+
+				"onboarding again", st.APIInvokerID, err, cfg.NotificationDestination)
+			st = nil
+		}
 	}
 	if st != nil {
 		if err := i.use(st); err != nil {
@@ -103,7 +135,14 @@ func Start(ctx context.Context, cfg config.Capif, info string) (*Invoker, error)
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if err := i.setUp(ctx); err != nil {
+		i.stapler.Load().Close()
 		return nil, err
+	}
+	if cfg.NotificationListen != "" {
+		if err := i.serveNotifications(); err != nil {
+			i.stapler.Load().Close()
+			return nil, err
+		}
 	}
 	return i, nil
 }
@@ -126,26 +165,98 @@ func (i *Invoker) APIRoot() string {
 	return i.apiRoot
 }
 
+// parseCertificates returns the certificates of PEM data, as
+// x509.CertPool.AppendCertsFromPEM takes them.
+func parseCertificates(data []byte) []*x509.Certificate {
+	var certs []*x509.Certificate
+	for len(data) > 0 {
+		var block *pem.Block
+		if block, data = pem.Decode(data); block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			continue
+		}
+		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+			certs = append(certs, cert)
+		}
+	}
+	return certs
+}
+
+// issuerOf returns the CA of the CAPIF core function that issued cert, nil
+// without one.
+func (i *Invoker) issuerOf(cert *x509.Certificate) *x509.Certificate {
+	if cert == nil {
+		return nil
+	}
+	for _, ca := range i.cas {
+		if bytes.Equal(cert.RawIssuer, ca.RawSubject) && cert.CheckSignatureFrom(ca) == nil {
+			return ca
+		}
+	}
+	return nil
+}
+
 // use takes the state of an onboarding: the client certificate of
-// CAPIF-1e and the onboarding secret.
+// CAPIF-1e and the onboarding secret. The certificate goes with its OCSP
+// response, fetched from the responder of its authority information access
+// (TS 33.310 cl. 6.1b; RFC 6066 cl. 8; RFC 8446 cl. 4.4.2.1).
 func (i *Invoker) use(st *state) error {
 	cert, err := tls.X509KeyPair([]byte(st.Certificate), []byte(st.PrivateKey))
 	if err != nil {
 		return fmt.Errorf("state %s: %w", i.cfg.State, err)
 	}
+	// The CA that issued the certificate is in the request and checks the
+	// response (RFC 6960 cl. 4.1.1 and 3.2). Without it, as for a state of
+	// another CA, the certificate goes without a response.
+	issuer := i.issuerOf(cert.Leaf)
+	var stapler *sbitls.Stapler
 	if i.cfg.AefCA != "" {
 		// CAPIF-2e: the certificate of the onboarding at the AEF, and the
-		// CA of the AEF (TS 33.122 cl. 6.5.2.3 step 5).
-		if err = sbitls.Init(sbitls.Config{KeyPair: &cert, CA: i.cfg.AefCA, Logger: logger.CapifLog}); err != nil {
+		// CA of the AEF (TS 33.122 cl. 6.5.2.3 step 5). A client of its own
+		// for each API invoker: the AF may be the API invoker of several
+		// CAPIF core functions, one per home network.
+		sc := sbitls.Config{KeyPair: &cert, CA: i.cfg.AefCA, Logger: logger.CapifLog}
+		if issuer != nil {
+			sc.Issuer = i.cfg.CcfCA
+		}
+		c, err := sbitls.New(sc)
+		if err != nil {
 			return fmt.Errorf("aefCa: %w", err)
 		}
+		stapler = c.Stapler()
 		// A session with the certificate of an earlier onboarding is of
 		// another API invoker.
-		openapi.CloseIdleConnections()
+		if i.aef != nil {
+			i.aef.CloseIdleConnections()
+		}
+		i.aef = &http.Client{
+			Timeout: requestTimeout,
+			Transport: &http2.Transport{
+				DialTLSContext:  c.DialTLSContext,
+				ReadIdleTimeout: openapi.ReadIdleTimeoutPeriod,
+				PingTimeout:     openapi.PingTimeoutPeriod,
+			},
+		}
+	} else {
+		stapler = sbitls.NewStapler(cert, issuer, logger.CapifLog)
 	}
 	i.st = st
-	i.ccf = i.httpClient(&cert)
+	i.ccf = i.httpClient(stapler)
+	// The fetches for the certificate of an earlier onboarding stop.
+	i.stapler.Swap(stapler).Close()
+	i.revoked = nil
 	return nil
+}
+
+// HTTPClient returns the client of CAPIF-2e for the requests to the NEF:
+// TLS with the certificate of the API invoker. It is nil with the http
+// scheme, for the default client of the openapi package.
+func (i *Invoker) HTTPClient() *http.Client {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.aef
 }
 
 // forget drops the onboarding and its state file.
@@ -156,15 +267,11 @@ func (i *Invoker) forget() {
 	}
 }
 
-// httpClient returns a client of CAPIF-1e: TLS 1.3, or TLS 1.2 with only
-// ECDHE and AEAD cipher suites (TS 33.210 cl. 6.2), the CA of the CAPIF core
-// function and its CRL (TS 33.310 cl. 6.3.1) and, after onboarding, the client
-// certificate (TS 33.122 cl. 6.3.1.1).
-func (i *Invoker) httpClient(cert *tls.Certificate) *http.Client {
-	tc := &tls.Config{
-		RootCAs:          i.pool,
-		VerifyConnection: i.crl.VerifyConnection,
-		MinVersion:       tls.VersionTLS12,
+// tlsConfig returns the TLS of CAPIF-1e and of the notifications: TLS 1.3,
+// or TLS 1.2 with only ECDHE and AEAD cipher suites (TS 33.210 cl. 6.2).
+func (i *Invoker) tlsConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
 		CipherSuites: []uint16{
 			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -174,8 +281,19 @@ func (i *Invoker) httpClient(cert *tls.Certificate) *http.Client {
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 		},
 	}
-	if cert != nil {
-		tc.Certificates = []tls.Certificate{*cert}
+}
+
+// httpClient returns a client of CAPIF-1e, with the TLS of tlsConfig, the CA
+// of the CAPIF core function and, after onboarding, the client certificate
+// with its OCSP response (TS 33.122 cl. 6.3.1.1). The revocation of the
+// server is checked by the OCSP response of the handshake and by the CRL of
+// the CA of the CAPIF core function (TS 33.310 cl. 6.1b and 6.3.1).
+func (i *Invoker) httpClient(stapler *sbitls.Stapler) *http.Client {
+	tc := i.tlsConfig()
+	tc.RootCAs = i.pool
+	tc.VerifyConnection = i.crl.VerifyServer
+	if stapler != nil {
+		tc.GetClientCertificate = stapler.GetClientCertificate
 	}
 	return &http.Client{
 		Timeout:   requestTimeout,
@@ -293,6 +411,10 @@ func (i *Invoker) checkCertificate(st *state, pub *ecdsa.PublicKey) error {
 	if !pub.Equal(cert.PublicKey) || cert.Subject.CommonName != st.APIInvokerID {
 		return errors.New("onboarding at the CCF: the certificate is not the one of this API invoker")
 	}
+	if err := servesNotifications(st, i.cfg.NotificationDestination); err != nil {
+		return fmt.Errorf("onboarding at the CCF: API invoker certificate: %v, for the notifications at %s", err,
+			i.cfg.NotificationDestination)
+	}
 	return nil
 }
 
@@ -316,7 +438,7 @@ func (i *Invoker) prepare(ctx context.Context) error {
 		}
 		return fmt.Errorf("discovery of %s at the CCF: %w", AkmaAPI, describe(err))
 	}
-	apiRoot, aefID, err := chooseAEF(drsp.DiscoveredAPIs.ServiceAPIDescriptions, i.cfg.APIScheme)
+	apiRoot, aefID, apiID, err := chooseAEF(drsp.DiscoveredAPIs.ServiceAPIDescriptions, i.cfg.APIScheme)
 	if err != nil {
 		return err
 	}
@@ -354,7 +476,11 @@ func (i *Invoker) prepare(ctx context.Context) error {
 
 	acfg := AEFSecurity.NewConfiguration()
 	acfg.SetBasePath(apiRoot)
-	acfg.SetHTTPClient(&http.Client{Timeout: requestTimeout})
+	if i.aef != nil {
+		acfg.SetHTTPClient(i.aef)
+	} else {
+		acfg.SetHTTPClient(&http.Client{Timeout: requestTimeout})
+	}
 	if _, err := AEFSecurity.NewAPIClient(acfg).CheckAuthenticationRequestApi.CheckAuthReq(ctx,
 		&AEFSecurity.CheckAuthReqRequest{CheckAuthenticationReq: &models.CapifCheckAuthenticationReq{
 			ApiInvokerId:      id,
@@ -363,7 +489,7 @@ func (i *Invoker) prepare(ctx context.Context) error {
 		return fmt.Errorf("check-authentication at the NEF %s: %w", apiRoot, describe(err))
 	}
 	logger.CapifLog.Infof("The NEF has the authentication data of API invoker %s", id)
-	i.apiRoot, i.aefID, i.token = apiRoot, aefID, ""
+	i.apiRoot, i.aefID, i.apiID, i.token = apiRoot, aefID, apiID, ""
 	return nil
 }
 
@@ -388,10 +514,16 @@ func (i *Invoker) Invalidate() {
 // accessToken returns the access token, requested at the first use, kept
 // only in memory and renewed renewBefore before the end of expires_in
 // (TS 33.122 Annex C.4.1 and C.5). When the CAPIF core function no longer
-// knows the API invoker, the AF onboards again, once.
+// knows the API invoker, the AF onboards again, once. After the revocation
+// of its authorization for the AKMA API (TS 29.222 cl. 5.6.2.5.2), there is
+// none: a new onboarding is for the operator.
 func (i *Invoker) accessToken(ctx context.Context) (string, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if cause, revoked := i.revocation(); revoked {
+		return "", fmt.Errorf("the authorization of API invoker %s for %s at AEF %s is revoked (%s)",
+			i.st.APIInvokerID, AkmaAPI, i.aefID, cause)
+	}
 	if i.token != "" && i.now().Before(i.expiry.Add(-renewBefore)) {
 		return i.token, nil
 	}
@@ -452,8 +584,10 @@ func (i *Invoker) requestToken(ctx context.Context) (string, error) {
 // configuration asks for it (Offboard_API_Invoker, TS 29.222 cl. 5.5.2.3;
 // TS 33.122 cl. 6.8), and deletes its state (step 5).
 func (i *Invoker) Close(ctx context.Context) {
+	i.stopNotifications(ctx)
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	defer func() { i.stapler.Load().Close() }()
 	if !i.cfg.OffboardOnExit || i.st == nil {
 		return
 	}

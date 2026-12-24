@@ -50,7 +50,7 @@ func main() {
 		fqdn      = flag.String("fqdn", "af1.akma.example", "FQDN of the AF (sent in Host, checked in the realm)")
 		profile   = flag.String("profile", akmatls.ProfileDigestHTTP, "Ua* profile: "+profiles)
 		connect   = flag.String("connect", "192.168.16.129", "address of the AF, with the port of the profile when absent")
-		caFile    = flag.String("ca", "", "certificate of the CA of the AF, PEM (digest-tls)")
+		caFile    = flag.String("ca", "", "certificate of the CA of the AF, PEM (digest-tls): the chain and the revocation of the certificate of the AF")
 		reconnect = flag.Bool("reconnect", false, "a new TLS connection or DTLS association for each request, resuming the previous session; oscore: a new POST /akma for each request")
 		rekey     = flag.Bool("rekey", false, "oscore: renew the security context before each request (RFC 8613 Appendix B.2)")
 		tls12     = flag.Bool("tls12", false, "digest-tls: TLS 1.2 only")
@@ -127,6 +127,7 @@ func run(o options) error {
 			if cfg.TLS, err = k2Config(o); err != nil {
 				return err
 			}
+			cfg.Logf = func(format string, args ...any) { fmt.Printf(format+"\n", args...) }
 		}
 		if s, err = uaclient.NewSession(cfg); err != nil {
 			return err
@@ -292,7 +293,8 @@ func keySource(o options) (uaclient.KeySource, error) {
 
 // k2Config returns the TLS configuration of digest-tls: the certificate of
 // the AF must chain to -ca and name the FQDN of the AF (TS 33.222
-// cl. 5.3.1.3).
+// cl. 5.3.1.3). The session adds the check of its revocation, with -ca as
+// the issuer.
 func k2Config(o options) (*tls.Config, error) {
 	if o.caFile == "" {
 		return nil, errors.New("-ca is required with -profile digest-tls")

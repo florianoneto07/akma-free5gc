@@ -76,10 +76,10 @@ func TestCrl(t *testing.T) {
 	if c.Revoked(serial) {
 		t.Fatal("revoked before the offboarding")
 	}
-	if !c.Offboard("a") {
+	if _, ok := c.Offboard("a"); !ok {
 		t.Fatal("offboarding refused")
 	}
-	if c.Offboard("a") {
+	if _, ok := c.Offboard("a"); ok {
 		t.Fatal("second offboarding accepted")
 	}
 	if !c.Revoked(serial) {
@@ -131,7 +131,7 @@ func TestCrlNotConfigured(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.invokers["a"] = &Invoker{Id: "a", Serial: big.NewInt(1)}
-	if !c.Offboard("a") {
+	if _, ok := c.Offboard("a"); !ok {
 		t.Fatal("offboarding refused")
 	}
 }

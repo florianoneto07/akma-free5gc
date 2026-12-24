@@ -1,0 +1,456 @@
+diff --git a/internal/sbi/api_subscriberdatamanagement.go b/internal/sbi/api_subscriberdatamanagement.go
+index 15ad5d2..a91731b 100644
+--- a/internal/sbi/api_subscriberdatamanagement.go
++++ b/internal/sbi/api_subscriberdatamanagement.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/free5gc/openapi"
+ 	"github.com/free5gc/openapi/models"
+ 	"github.com/free5gc/udm/internal/logger"
++	"github.com/free5gc/udm/internal/sbi/processor"
+ 	"github.com/free5gc/util/metrics/sbi"
+ 	"github.com/free5gc/util/validator"
+ )
+@@ -473,10 +474,9 @@ func (s *Server) HandleGetSmData(c *gin.Context) {
+ 	s.Processor().GetSmDataProcedure(c, supi, plmnID, Dnn, Snssai, supportedFeatures)
+ }
+ 
+-// GetIdTranslationResult - retrieve a UE's SUPI
++// GetIdTranslationResult - retrieve the SUPI or the GPSI of a UE
++// (TS 29.503 cl. 5.2.2.2.10)
+ func (s *Server) HandleGetIdTranslationResult(c *gin.Context) {
+-	// req.Query.Set("SupportedFeatures", c.Query("supported-features"))
+-
+ 	logger.SdmLog.Infof("Handle GetIdTranslationResultRequest")
+ 
+ 	// TS 29.503 6.1.3.12.2
+@@ -496,7 +496,16 @@ func (s *Server) HandleGetIdTranslationResult(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	s.Processor().GetIdTranslationResultProcedure(c, ueId)
++	// TS 29.503 table 6.1.3.12.3.1-1
++	query, problemDetail := processor.ParseIdTranslationQuery(c.Request.URL.Query())
++	if problemDetail != nil {
++		logger.SdmLog.Warnf("Query parameter %s is invalid", problemDetail.InvalidParams[0].Param)
++		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++		c.JSON(int(problemDetail.Status), problemDetail)
++		return
++	}
++
++	s.Processor().GetIdTranslationResultProcedure(c, ueId, query)
+ }
+ 
+ func (s *Server) HandleGetMultipleIdentifiers(c *gin.Context) {
+diff --git a/internal/sbi/processor/id_translation.go b/internal/sbi/processor/id_translation.go
+new file mode 100644
+index 0000000..bc43e0d
+--- /dev/null
++++ b/internal/sbi/processor/id_translation.go
+@@ -0,0 +1,176 @@
++package processor
++
++import (
++	"net/http"
++	"net/url"
++	"regexp"
++	"slices"
++	"strings"
++
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/udm/internal/logger"
++	"github.com/free5gc/util/validator"
++)
++
++// IdTranslationQuery holds the query parameters of the identifier
++// translation that the UDM takes into account (TS 29.503
++// table 6.1.3.12.3.1-1). app-port-id and mtc-provider-info are not
++// supported; in a GET they are ignored (TS 29.500 cl. 5.2.9).
++type IdTranslationQuery struct {
++	SupportedFeatures string
++	AfId              string
++	RequestedGpsiType models.GpsiType
++}
++
++// supportedFeaturesPattern is the SupportedFeatures pattern of TS 29.571.
++var supportedFeaturesPattern = regexp.MustCompile(`^[A-Fa-f0-9]*$`)
++
++// ParseIdTranslationQuery reads the query parameters of the identifier
++// translation. A value that cannot be used is answered with 400
++// OPTIONAL_QUERY_PARAM_INCORRECT (TS 29.500 table 5.2.7.2-1), with the
++// parameter in invalidParams.
++func ParseIdTranslationQuery(q url.Values) (IdTranslationQuery, *models.ProblemDetails) {
++	query := IdTranslationQuery{
++		SupportedFeatures: q.Get("supported-features"),
++		AfId:              q.Get("af-id"),
++		RequestedGpsiType: models.GpsiType(q.Get("requested-gpsi-type")),
++	}
++	if !supportedFeaturesPattern.MatchString(query.SupportedFeatures) {
++		return query, queryParamIncorrect("supported-features", "not a SupportedFeatures string")
++	}
++	switch query.RequestedGpsiType {
++	case "", models.GpsiType_MSISDN, models.GpsiType_EXT_ID, models.GpsiType_EXT_GROUP_ID:
++	default:
++		return query, queryParamIncorrect("requested-gpsi-type", "not a GpsiType")
++	}
++	if q.Has("af-id") && query.AfId == "" {
++		return query, queryParamIncorrect("af-id", "empty")
++	}
++	return query, nil
++}
++
++func queryParamIncorrect(param, reason string) *models.ProblemDetails {
++	return &models.ProblemDetails{
++		Title:         "Bad Request",
++		Status:        http.StatusBadRequest,
++		Detail:        "query parameter " + param + " is invalid",
++		Cause:         "OPTIONAL_QUERY_PARAM_INCORRECT",
++		InvalidParams: []models.InvalidParam{{Param: param, Reason: reason}},
++	}
++}
++
++// idTranslationResult builds the answer of the identifier translation of
++// ueId (TS 29.503 cl. 5.2.2.2.10; table 6.1.6.2.18-1) from the identity
++// data of the UE in the UDR (TS 29.505 table 5.4.2.7-1).
++func idTranslationResult(ueId string, data *models.IdentityData, query IdTranslationQuery) (
++	*models.IdTranslationResult, *models.ProblemDetails,
++) {
++	// Table 6.1.6.2.18-1, NOTE: "When the UDM receives an af-id as AF
++	// specific query parameter, the UDM authorizes the identity translation
++	// request based on the list of allowed AFs received from the UDR."
++	// Without the list, any AF is allowed (TS 29.505 table 5.4.2.7-1).
++	if query.AfId != "" && len(data.AllowedAfIds) > 0 && !slices.Contains(data.AllowedAfIds, query.AfId) {
++		return nil, &models.ProblemDetails{
++			Title:  "Forbidden",
++			Status: http.StatusForbidden,
++			Detail: "the AF is not allowed to translate the identifiers of this UE",
++			Cause:  "AF_NOT_ALLOWED",
++		}
++	}
++
++	result := &models.IdTranslationResult{}
++	if query.SupportedFeatures != "" {
++		// TS 29.500 cl. 6.6.2: the features supported by both sides. No
++		// feature of table 6.1.8-1 applies to this resource.
++		result.SupportedFeatures = "0"
++	}
++
++	if validator.IsValidSupi(ueId) {
++		// SUPI to GPSI: the "gpsi" attribute "shall be present if a valid
++		// GPSI value is available".
++		result.Supi = ueId
++		result.Gpsi = gpsiForAf(data, query)
++		return result, nil
++	}
++
++	// GPSI to SUPI. In "gpsi", "the GPSI type that was not used in ueId, if
++	// available" (table 6.1.3.12.3.1-1, requested-gpsi-type, which is not
++	// used with a GPSI).
++	for _, supi := range data.SupiList {
++		if validator.IsValidSupi(supi) {
++			result.Supi = supi
++			break
++		}
++	}
++	if result.Supi == "" {
++		return nil, &models.ProblemDetails{
++			Title:  "Not Found",
++			Status: http.StatusNotFound,
++			Detail: "no SUPI for this GPSI",
++			Cause:  "DATA_NOT_FOUND",
++		}
++	}
++	other := models.GpsiType_EXT_ID
++	if strings.HasPrefix(ueId, "extid-") {
++		other = models.GpsiType_MSISDN
++	}
++	result.Gpsi = firstGpsi(data.GpsiList, other)
++	return result, nil
++}
++
++// gpsiForAf picks the GPSI of a SUPI (TS 29.503 table 6.1.6.2.18-1, NOTE):
++// with an af-id, the GPSI of that AF in afIdGpsis; otherwise, the first
++// GPSI of the list, which "can be used by any authorized AF". Only a valid
++// GPSI of the requested type, when the request has one, is given. The UDM
++// does not generate AF specific GPSIs and does not send additionalGpsis
++// ("may"), so that an AF does not get the GPSIs of the others.
++func gpsiForAf(data *models.IdentityData, query IdTranslationQuery) string {
++	if query.AfId != "" {
++		if gpsi, ok := data.AfIdGpsis[query.AfId]; ok && gpsiOfType(gpsi, query.RequestedGpsiType) {
++			return gpsi
++		}
++	}
++	return firstGpsi(data.GpsiList, query.RequestedGpsiType)
++}
++
++func firstGpsi(gpsis []string, gpsiType models.GpsiType) string {
++	for _, gpsi := range gpsis {
++		if gpsiOfType(gpsi, gpsiType) {
++			return gpsi
++		}
++	}
++	return ""
++}
++
++// gpsiOfType tells whether gpsi is a valid GPSI (TS 29.571 Gpsi: an MSISDN
++// of TS 23.003 cl. 3.3 or an External Identifier of cl. 19.7.2) of the
++// type, or of any type when the type is empty. "msisdn-" without digits,
++// which the web console stores for a blank MSISDN, is not valid.
++func gpsiOfType(gpsi string, gpsiType models.GpsiType) bool {
++	if !validator.IsValidGpsi(gpsi) {
++		return false
++	}
++	switch gpsiType {
++	case "":
++		return true
++	case models.GpsiType_MSISDN:
++		return strings.HasPrefix(gpsi, "msisdn-")
++	case models.GpsiType_EXT_ID:
++		return strings.HasPrefix(gpsi, "extid-")
++	default:
++		return false
++	}
++}
++
++func logIdTranslation(ueId string, result *models.IdTranslationResult, query IdTranslationQuery) {
++	if result.Supi != ueId {
++		logger.SdmLog.Infof("Identifier translation of %s: SUPI %s", ueId, result.Supi)
++		return
++	}
++	gpsi := result.Gpsi
++	if gpsi == "" {
++		gpsi = "none"
++	}
++	logger.SdmLog.Infof("Identifier translation of %s: GPSI %s (af-id %q, requested GPSI type %q)",
++		ueId, gpsi, query.AfId, query.RequestedGpsiType)
++}
+diff --git a/internal/sbi/processor/id_translation_test.go b/internal/sbi/processor/id_translation_test.go
+new file mode 100644
+index 0000000..30752af
+--- /dev/null
++++ b/internal/sbi/processor/id_translation_test.go
+@@ -0,0 +1,168 @@
++package processor
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/h2non/gock"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/mock/gomock"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++	udm_context "github.com/free5gc/udm/internal/context"
++	"github.com/free5gc/udm/internal/sbi/consumer"
++	mockapp "github.com/free5gc/udm/pkg/mockapp"
++)
++
++const (
++	idTestSupi   = "imsi-208930000000001"
++	idTestMsisdn = "msisdn-5511999990001"
++	idTestExtId  = "extid-ue1@akma.example"
++	idTestAfId   = "af1.akma.example.FF00000001"
++	idTestAfExt  = "extid-af1-user@akma.example"
++)
++
++func TestParseIdTranslationQuery(t *testing.T) {
++	q, pd := ParseIdTranslationQuery(url.Values{
++		"af-id": {idTestAfId}, "requested-gpsi-type": {"EXT_ID"}, "supported-features": {"0"},
++	})
++	require.Nil(t, pd)
++	require.Equal(t, IdTranslationQuery{SupportedFeatures: "0", AfId: idTestAfId, RequestedGpsiType: "EXT_ID"}, q)
++
++	q, pd = ParseIdTranslationQuery(url.Values{"app-port-id": {"x"}})
++	require.Nil(t, pd, "app-port-id is ignored in a GET (TS 29.500 cl. 5.2.9)")
++	require.Equal(t, IdTranslationQuery{}, q)
++
++	for _, bad := range []url.Values{
++		{"requested-gpsi-type": {"IMSI"}},
++		{"supported-features": {"xyz"}},
++		{"af-id": {""}},
++	} {
++		_, pd = ParseIdTranslationQuery(bad)
++		require.NotNil(t, pd, "%v", bad)
++		require.Equal(t, int32(http.StatusBadRequest), pd.Status)
++		require.Equal(t, "OPTIONAL_QUERY_PARAM_INCORRECT", pd.Cause)
++		require.Len(t, pd.InvalidParams, 1)
++	}
++}
++
++func TestIdTranslationResult(t *testing.T) {
++	data := models.IdentityData{
++		SupiList: []string{idTestSupi},
++		GpsiList: []string{"msisdn-", idTestMsisdn, idTestExtId},
++	}
++	withAf := data
++	withAf.AllowedAfIds = []string{idTestAfId}
++	withAf.AfIdGpsis = map[string]string{idTestAfId: idTestAfExt}
++
++	cases := []struct {
++		name      string
++		ueId      string
++		data      models.IdentityData
++		query     IdTranslationQuery
++		supi      string
++		gpsi      string
++		status    int32
++		cause     string
++		supported string
++	}{
++		{name: "SUPI: the first valid GPSI; the blank MSISDN of the web console is skipped",
++			ueId: idTestSupi, data: data, supi: idTestSupi, gpsi: idTestMsisdn},
++		{name: "SUPI: the requested type", ueId: idTestSupi, data: data,
++			query: IdTranslationQuery{RequestedGpsiType: models.GpsiType_EXT_ID}, supi: idTestSupi, gpsi: idTestExtId},
++		{name: "SUPI: no GPSI of the requested type", ueId: idTestSupi,
++			data:  models.IdentityData{SupiList: []string{idTestSupi}, GpsiList: []string{idTestMsisdn}},
++			query: IdTranslationQuery{RequestedGpsiType: models.GpsiType_EXT_ID}, supi: idTestSupi},
++		{name: "SUPI: only the blank MSISDN, no gpsi", ueId: idTestSupi,
++			data: models.IdentityData{SupiList: []string{idTestSupi}, GpsiList: []string{"msisdn-"}}, supi: idTestSupi},
++		{name: "SUPI: the GPSI of the AF", ueId: idTestSupi, data: withAf,
++			query: IdTranslationQuery{AfId: idTestAfId}, supi: idTestSupi, gpsi: idTestAfExt},
++		{name: "SUPI: the GPSI of the AF is not of the requested type", ueId: idTestSupi, data: withAf,
++			query: IdTranslationQuery{AfId: idTestAfId, RequestedGpsiType: models.GpsiType_MSISDN},
++			supi:  idTestSupi, gpsi: idTestMsisdn},
++		{name: "SUPI: an AF outside allowedAfIds", ueId: idTestSupi, data: withAf,
++			query: IdTranslationQuery{AfId: "af9.akma.example.FF00000001"}, status: http.StatusForbidden,
++			cause: "AF_NOT_ALLOWED"},
++		{name: "SUPI: without allowedAfIds any AF is allowed", ueId: idTestSupi, data: data,
++			query: IdTranslationQuery{AfId: "af9.akma.example.FF00000001"}, supi: idTestSupi, gpsi: idTestMsisdn},
++		{name: "SUPI: supported-features", ueId: idTestSupi, data: data,
++			query: IdTranslationQuery{SupportedFeatures: "1"}, supi: idTestSupi, gpsi: idTestMsisdn, supported: "0"},
++		{name: "MSISDN: the SUPI and the External Identifier", ueId: idTestMsisdn, data: data,
++			supi: idTestSupi, gpsi: idTestExtId},
++		{name: "External Identifier: the SUPI and the MSISDN", ueId: idTestExtId, data: data,
++			supi: idTestSupi, gpsi: idTestMsisdn},
++		{name: "GPSI: an AF outside allowedAfIds", ueId: idTestMsisdn, data: withAf,
++			query: IdTranslationQuery{AfId: "af9.akma.example.FF00000001"}, status: http.StatusForbidden,
++			cause: "AF_NOT_ALLOWED"},
++		{name: "GPSI: no SUPI", ueId: idTestMsisdn, data: models.IdentityData{GpsiList: []string{idTestMsisdn}},
++			status: http.StatusNotFound, cause: "DATA_NOT_FOUND"},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			result, pd := idTranslationResult(c.ueId, &c.data, c.query)
++			if c.status != 0 {
++				require.Nil(t, result)
++				require.NotNil(t, pd)
++				require.Equal(t, c.status, pd.Status)
++				require.Equal(t, c.cause, pd.Cause)
++				return
++			}
++			require.Nil(t, pd)
++			require.Equal(t, c.supi, result.Supi)
++			require.Equal(t, c.gpsi, result.Gpsi)
++			require.Equal(t, c.supported, result.SupportedFeatures)
++			require.Empty(t, result.AdditionalGpsis)
++		})
++	}
++}
++
++// TestGetIdTranslationResultProcedure runs the translation of a SUPI against
++// a mocked UDR. Without the fix of F10, the answer had the SUPI in "gpsi".
++func TestGetIdTranslationResultProcedure(t *testing.T) {
++	defer gock.Off()
++	openapi.InterceptH2CClient()
++	defer openapi.RestoreH2CClient()
++
++	gock.New("http://127.0.0.4:8000/nudr-dr/v2").
++		Get("/subscription-data/"+idTestSupi+"/identity-data").
++		Reply(200).
++		AddHeader("Content-Type", "application/json").
++		JSON(models.IdentityData{
++			SupiList:     []string{idTestSupi},
++			GpsiList:     []string{idTestMsisdn, idTestExtId},
++			AllowedAfIds: []string{idTestAfId},
++			AfIdGpsis:    map[string]string{idTestAfId: idTestAfExt},
++		})
++
++	ctrl := gomock.NewController(t)
++	defer ctrl.Finish()
++	mockApp := mockapp.NewMockApp(ctrl)
++	testConsumer, err := consumer.NewConsumer(mockApp)
++	require.NoError(t, err)
++	testProcessor, err := NewProcessor(mockApp)
++	require.NoError(t, err)
++	ue := new(udm_context.UdmUeContext)
++	ue.Init()
++	ue.Supi = idTestSupi
++	ue.UdrUri = "http://127.0.0.4:8000"
++	udm_context.GetSelf().UdmUePool.Store(idTestSupi, ue)
++	mockApp.EXPECT().Consumer().Return(testConsumer).AnyTimes()
++	mockApp.EXPECT().Context().Return(
++		&udm_context.UDMContext{OAuth2Required: false, NrfUri: "http://127.0.0.10:8000", NfId: "1"},
++	).AnyTimes()
++
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	testProcessor.GetIdTranslationResultProcedure(c, idTestSupi,
++		IdTranslationQuery{AfId: idTestAfId, RequestedGpsiType: models.GpsiType_EXT_ID})
++	require.Equal(t, http.StatusOK, rec.Code)
++	var raw map[string]any
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
++	require.Equal(t, map[string]any{"supi": idTestSupi, "gpsi": idTestAfExt}, raw)
++	require.True(t, gock.IsDone())
++}
+diff --git a/internal/sbi/processor/subscriber_data_management.go b/internal/sbi/processor/subscriber_data_management.go
+index 7fc7acc..6cb0d04 100644
+--- a/internal/sbi/processor/subscriber_data_management.go
++++ b/internal/sbi/processor/subscriber_data_management.go
+@@ -63,18 +63,21 @@ func (p *Processor) GetAmDataProcedure(c *gin.Context, supi string, plmnID strin
+ 	c.String(http.StatusInternalServerError, "accessAndMobilitySubscriptionDataResp is nil")
+ }
+ 
+-func (p *Processor) GetIdTranslationResultProcedure(c *gin.Context, gpsi string) {
++// GetIdTranslationResultProcedure translates a GPSI into the SUPI, or a SUPI
++// into the GPSI (TS 29.503 cl. 5.2.2.2.10), with the identity data of the UE
++// in the UDR (TS 29.505 cl. 5.2.23).
++func (p *Processor) GetIdTranslationResultProcedure(c *gin.Context, ueId string, query IdTranslationQuery) {
+ 	ctx, pd, err := p.Context().GetTokenCtx(models.ServiceName_NUDR_DR, models.NrfNfManagementNfType_UDR)
+ 	if err != nil {
+ 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+ 		c.JSON(int(pd.Status), pd)
++		return
+ 	}
+-	var idTranslationResult models.IdTranslationResult
+ 	var getIdentityDataRequest Nudr_DataRepository.GetIdentityDataRequest
+ 
+-	getIdentityDataRequest.UeId = &gpsi
++	getIdentityDataRequest.UeId = &ueId
+ 
+-	clientAPI, err := p.Consumer().CreateUDMClientToUDR(gpsi)
++	clientAPI, err := p.Consumer().CreateUDMClientToUDR(ueId)
+ 	if err != nil {
+ 		problemDetails := openapi.ProblemDetailsSystemFailure(err.Error())
+ 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+@@ -99,19 +102,16 @@ func (p *Processor) GetIdTranslationResultProcedure(c *gin.Context, gpsi string)
+ 		return
+ 	}
+ 
+-	if idList := idTranslationResultResp.IdentityData; idList.SupiList != nil {
+-		// GetCorrespondingSupi get corresponding Supi(here IMSI) matching the given Gpsi from the queried SUPI list from UDR
+-		idTranslationResult.Supi = udm_context.GetCorrespondingSupi(idList)
+-		idTranslationResult.Gpsi = gpsi
+-		c.JSON(http.StatusOK, idTranslationResult)
+-	} else {
+-		problemDetails := &models.ProblemDetails{
+-			Status: http.StatusNotFound,
+-			Cause:  "DATA_NOT_FOUND",
+-		}
++	result, problemDetails := idTranslationResult(ueId, &idTranslationResultResp.IdentityData, query)
++	if problemDetails != nil {
++		logger.SdmLog.Infof("Identifier translation of %s refused: %d %s", ueId, problemDetails.Status,
++			problemDetails.Cause)
+ 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+ 		c.JSON(int(problemDetails.Status), problemDetails)
++		return
+ 	}
++	logIdTranslation(ueId, result, query)
++	c.JSON(http.StatusOK, result)
+ }
+ 
+ func (p *Processor) GetSupiProcedure(c *gin.Context,

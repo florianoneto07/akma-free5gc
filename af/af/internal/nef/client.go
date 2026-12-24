@@ -33,6 +33,14 @@ type Invalidator interface {
 	Invalidate()
 }
 
+// Transport is a TokenSource that also gives the HTTP client of the requests
+// to the NEF, such as the API invoker with its certificate on CAPIF-2e
+// (TS 33.122 cl. 6.5.2.3). A nil client is the default one of the openapi
+// package.
+type Transport interface {
+	HTTPClient() *http.Client
+}
+
 // Client requests K_AF from the NEF.
 type Client struct {
 	cfg       *configuration
@@ -43,18 +51,19 @@ type Client struct {
 // New returns a client of the NEF at apiRoot. With anonymous, the requests
 // carry anonInd (TS 33.535 cl. 6.2.2).
 func New(apiRoot string, anonymous bool, tokens TokenSource) *Client {
-	return &Client{
-		cfg:       &configuration{basePath: apiRoot + "/3gpp-akma/v1"},
-		anonymous: anonymous,
-		tokens:    tokens,
+	cfg := &configuration{basePath: apiRoot + "/3gpp-akma/v1"}
+	if t, ok := tokens.(Transport); ok {
+		cfg.client = t.HTTPClient
 	}
+	return &Client{cfg: cfg, anonymous: anonymous, tokens: tokens}
 }
 
 // Source names where the client obtains K_AF, for the log.
 func (c *Client) Source() string { return "the NEF" }
 
 // ApplicationKey requests the K_AF of aKid for the AF_ID id. The NEF never
-// returns the SUPI (TS 33.535 cl. 6.3 step 5). When the NEF refuses the
+// returns the SUPI, and by local policy may return the GPSI (external ID) of
+// the UE (TS 33.535 cl. 6.3 step 5). When the NEF refuses the
 // access token (RFC 6750 cl. 3.1) of an Invalidator, the request is sent
 // again once, with a new token.
 func (c *Client) ApplicationKey(ctx context.Context, id afid.AfID, aKid string) (aanf.Key, error) {
@@ -106,7 +115,7 @@ func (c *Client) retrieve(ctx context.Context, id afid.AfID, aKid string) (aanf.
 		if d.Expiry == nil {
 			return aanf.Key{}, rsp.StatusCode, fmt.Errorf("%w: expiry missing", aanf.ErrUnavailable)
 		}
-		return aanf.Key{KAf: kaf, Expiry: *d.Expiry}, rsp.StatusCode, nil
+		return aanf.Key{KAf: kaf, Expiry: *d.Expiry, Gpsi: d.Gpsi}, rsp.StatusCode, nil
 	case http.StatusNoContent:
 		return aanf.Key{}, rsp.StatusCode, fmt.Errorf("%w: NEF answered 204 No Content", aanf.ErrUnavailable)
 	}
@@ -127,11 +136,18 @@ func (c *Client) retrieve(ctx context.Context, id afid.AfID, aKid string) (aanf.
 // configuration is the openapi.Configuration of the NEF client.
 type configuration struct {
 	basePath string
+	client   func() *http.Client
 }
 
 func (c *configuration) BasePath() string                    { return c.basePath }
 func (c *configuration) Host() string                        { return "" }
 func (c *configuration) UserAgent() string                   { return "AF" }
 func (c *configuration) DefaultHeader() map[string]string    { return map[string]string{} }
-func (c *configuration) HTTPClient() *http.Client            { return nil }
 func (c *configuration) Metrics() openapi.RequestMetricsHook { return nil }
+
+func (c *configuration) HTTPClient() *http.Client {
+	if c.client == nil {
+		return nil
+	}
+	return c.client()
+}

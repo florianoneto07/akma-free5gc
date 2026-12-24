@@ -42,7 +42,11 @@ func (s *Server) PSKKey(ctx context.Context, id afid.AfID, identity, remote stri
 		return PSKSession{}, kdf.Key{}, ErrPSKIdentity
 	}
 	sess, kaf, err := s.ApplicationKey(ctx, id, aKid, remote)
-	if errors.Is(err, aanf.ErrKeyNotAvailable) {
+	switch {
+	case errors.Is(err, aanf.ErrNotServed):
+		logger.UaLog.Infof("A-KID %s refused without a request for its K_AF (AF_ID %s): %v; handshake refused", aKid,
+			id.Transport(), err)
+	case errors.Is(err, aanf.ErrKeyNotAvailable):
 		logger.UaLog.Infof("No K_AKMA at the AAnF for A-KID %s (AF_ID %s): handshake refused", aKid, id.Transport())
 	}
 	return sess, kaf, err

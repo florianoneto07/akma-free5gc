@@ -13,17 +13,23 @@ configuration:
     bindingIPv4: 127.0.0.1
     port: 8020
     fqdn: ccf.5gc.mnc093.mcc208.3gppnetwork.org # in /etc/hosts; the API provider reaches the CCF by this name
-    certificate: cert/sba/ccf-internal.pem # made by make-sba-certs.sh
+    certificate: cert/sba/ccf-internal.pem # made by make-sba-certs.sh; also the client of the notifications to the NEF and to the API management function
     key: cert/sba/ccf-internal.key
     ca: cert/sba/sba-ca.pem
+  capif5: # interface of the API management function, CAPIF-5 (TS 23.222 cl. 6.4.8): mutual TLS with the operator CA (TS 33.122 cl. 6.6), with the certificate and the name of the internal interface
+    bindingIPv4: 192.168.16.130 # the API management function of the laboratory runs on the AF host
+    port: 8021
   ca: # signs the client certificates of the API invokers (TS 33.122 cl. 6.1 step 4)
     certificate: cert/ccf-ca.pem
     key: cert/ccf-ca.key # ECDSA P-384, at least as strong as the keys it certifies (TS 33.310 cl. 6.1.1)
     invokerCertLifetime: 8760h
-    crlUri: http://192.168.16.130:8030/ccf-ca.crl # goes in the invoker certificates (TS 33.310 cl. 6.1.3a)
+    crlLdapUri: ldap://192.168.16.130:8389/CN=CAPIF%20core%20function%20test%20CA,O=AKMA%20test?certificateRevocationList;binary # the directory, the first name of the CRL distribution point of the invoker certificates (TS 33.310 cl. 6.1a)
+    crlUri: http://192.168.16.130:8030/ccf-ca.crl # goes in the invoker certificates (TS 33.310 cl. 6.1.3a), after crlLdapUri, in the same distribution point
+    ocspUri: http://192.168.16.130:8030/ocsp # the OCSP responder in the authority information access of the invoker certificates (TS 33.310 table 6.1.3c.3-1)
     crlFile: cert/crl/ccf-ca.crl # served by the CRL service; signed when an invoker offboards (TS 33.122 cl. 6.8)
   token: # access tokens (TS 29.222 cl. 5.6.2.3.2; TS 33.122 Annex C)
-    key: cert/ccf-token.key # ECDSA P-256, signed with ES256 (TS 33.210 cl. 6.3.3.1); the NEF checks with cert/ccf-token.pub.pem
+    key: cert/ccf-token.key # ECDSA P-256, signed with ES256 (TS 33.210 cl. 6.3.3.1)
+    certificate: cert/ccf-token.pem # from the CA of the CCF (TS 33.310 table 6.1.3c.3-2); its x5t#S256 goes in the tokens (TS 33.210 cl. 6.3.3.4), and the NEF checks with it
     lifetime: 10m
   credentialKey: cert/ccf-credential.key # ECDSA P-256, ES256; onboarding credentials: "ccf credential --profile <name>"
   providers: # API provider domain functions, fixed by configuration
@@ -32,6 +38,15 @@ configuration:
       apfId: nef-apf # publishes 3gpp-akma (TS 29.522 cl. 7.1)
       aefIds:
         - nef-aef
+      apiManagement: # the API management function of the provider (TS 23.222 cl. 6.3.6)
+        id: nef-mgmt # its {subscriberId} on CAPIF-5
+        nfInstanceId: e8b3398b-21de-4ef6-9777-02580c2c4f84 # of the capif-mgmt certificate (sba-entities.conf)
+  notifications: # deliveries of the CCF (TS 29.222 cl. 7.6): HTTP/1.1 over TLS, the connection kept by destination
+    timeout: 2s # for the answer of each attempt
+    retries: 2 # attempts after the first one, 1 s and 3 s later; then the notification is discarded
+  logs: # API invocation logs of the AEFs, in memory (TS 23.222 cl. 8.19.3 NOTE 2)
+    retention: 24h # how long each entry is kept
+    maxEntries: 10000 # past it, the oldest entry leaves
   invokerProfiles: # AFs that may onboard; the onboarding credential names the profile
     - name: af1-external
       apis:
@@ -49,6 +64,7 @@ configuration:
         - af1.akma.example.FF00000001 # simplified Ua*, test only (TS 33.220 H.2 NOTE 2)
         - af4.akma.example.FF00000001 # test only: outside the policy of the NEF
         - af5.akma.example.FF00000001 # test only: accepted by the NEF and not by the AAnF (negative test E07)
+        - af6.akma.example.FF00000001 # test only: the GPSI (external ID) of the UE through the NEF (checks M10 to M15)
 
 logger: # log output setting
   enable: true # true or false

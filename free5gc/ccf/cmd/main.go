@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -18,6 +19,7 @@ import (
 	ccf_context "github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/context"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/credential"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/logger"
+	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/oam"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/pkg/factory"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/pkg/service"
 	logger_util "github.com/free5gc/util/logger"
@@ -66,6 +68,33 @@ func main() {
 				Name:  "validity",
 				Usage: "validity of the credential",
 				Value: 24 * time.Hour,
+			},
+		},
+	}, {
+		Name: "revoke",
+		Usage: "Revoke the authorization of an API invoker (TS 23.222 cl. 8.23.4), as the API management " +
+			"function of an API provider, on CAPIF-5",
+		Action: revokeAction,
+		Flags: []cli.Flag{
+			configFlag,
+			&cli.StringFlag{
+				Name:     "cert",
+				Usage:    "client certificate of the API management function, in PEM",
+				Required: true,
+			},
+			&cli.StringFlag{
+				Name:     "key",
+				Usage:    "private key of the client certificate, in PEM",
+				Required: true,
+			},
+			&cli.StringFlag{
+				Name:     "invoker",
+				Usage:    "API invoker ID",
+				Required: true,
+			},
+			&cli.StringSliceFlag{
+				Name:  "api",
+				Usage: "API name; without it, every API of the profile of the API invoker",
 			},
 		},
 	}}
@@ -131,6 +160,31 @@ func credentialAction(cliCtx *cli.Context) error {
 		return err
 	}
 	fmt.Println(token)
+	return nil
+}
+
+// revokeAction asks the CCF to revoke the authorization of an API invoker and
+// prints its answer on stdout.
+func revokeAction(cliCtx *cli.Context) error {
+	cfg, err := factory.ReadConfig(cliCtx.String("config"))
+	if err != nil {
+		return err
+	}
+	client, err := oam.NewClient(cfg, cliCtx.String("cert"), cliCtx.String("key"), logger.SBILog)
+	if err != nil {
+		return err
+	}
+	status, body, err := client.Revoke(cliCtx.Context, oam.Revocation{
+		ApiInvokerId: cliCtx.String("invoker"),
+		ApiNames:     cliCtx.StringSlice("api"),
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status != http.StatusOK {
+		return fmt.Errorf("the CCF answered %d", status)
+	}
 	return nil
 }
 

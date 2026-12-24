@@ -1,0 +1,355 @@
+diff --git a/sbitls/crl.go b/sbitls/crl.go
+index 1732874..fc3eaf9 100644
+--- a/sbitls/crl.go
++++ b/sbitls/crl.go
+@@ -2,6 +2,7 @@ package sbitls
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
+@@ -9,6 +10,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"net"
+ 	"net/http"
+ 	"strings"
+ 	"sync"
+@@ -27,6 +29,7 @@ type crlStore struct {
+ 	mu      sync.Mutex
+ 	entries map[string]*crlEntry
+ 	skipped map[string]bool
++	options CrlCheckerOptions
+ 	client  *http.Client
+ 	log     Logger
+ }
+@@ -37,14 +40,20 @@ type crlEntry struct {
+ 	fetched time.Time
+ }
+ 
+-func newCrlStore(log Logger) *crlStore {
++func newCrlStore(log Logger) *crlStore { return newCrlStoreWith(log, CrlCheckerOptions{}) }
++
++func newCrlStoreWith(log Logger, o CrlCheckerOptions) *crlStore {
++	if o.Dial == nil {
++		o.Dial = (&net.Dialer{}).DialContext
++	}
+ 	return &crlStore{
+ 		entries: make(map[string]*crlEntry),
+ 		skipped: make(map[string]bool),
++		options: o,
+ 		log:     log,
+ 		client: &http.Client{
+ 			Timeout:   crlTimeout,
+-			Transport: &http.Transport{DisableKeepAlives: true},
++			Transport: &http.Transport{DisableKeepAlives: true, DialContext: o.Dial},
+ 			CheckRedirect: func(*http.Request, []*http.Request) error {
+ 				return http.ErrUseLastResponse
+ 			},
+@@ -161,9 +170,13 @@ func (s *crlStore) checkPeer(cert, issuer *x509.Certificate, response []byte, se
+ 	var result *ocspResult
+ 	if len(response) > 0 {
+ 		var err error
+-		if result, err = checkOCSPResponse(response, cert, issuer, time.Now()); err != nil {
++		result, err = checkOCSPResponse(response, cert, issuer, time.Now())
++		switch {
++		case err != nil:
+ 			s.log.Warnf("TLS peer %s: OCSP response invalid (%v); checking the CRL", certName(cert), err)
+-		} else {
++		case s.options.Response != nil:
++			s.options.Response(result.status.String(), result.nextUpdate)
++		default:
+ 			s.log.Infof("TLS peer %s: OCSP %s", certName(cert), result.status)
+ 		}
+ 	}
+@@ -271,12 +284,27 @@ type CrlChecker struct {
+ 	crls *crlStore
+ }
+ 
++// CrlCheckerOptions are the options of a CrlChecker.
++type CrlCheckerOptions struct {
++	// Dial opens the connections that fetch a CRL, to its ldap:// and to its
++	// http:// name: for example from the address of the PDU session of a UE.
++	// Without it, the connections are the ones of a net.Dialer.
++	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
++	// Response, when not nil, takes the status of each valid OCSP response of
++	// a peer, "good", "revoked" or "unknown", and its nextUpdate, in place of
++	// the line of the log.
++	Response func(status string, nextUpdate time.Time)
++}
++
+ // NewCrlChecker returns a checker with its own CRLs in memory.
+-func NewCrlChecker(log Logger) *CrlChecker {
++func NewCrlChecker(log Logger) *CrlChecker { return NewCrlCheckerWith(log, CrlCheckerOptions{}) }
++
++// NewCrlCheckerWith returns a checker as NewCrlChecker does, with options.
++func NewCrlCheckerWith(log Logger, o CrlCheckerOptions) *CrlChecker {
+ 	if log == nil {
+ 		log = discard{}
+ 	}
+-	return &CrlChecker{crls: newCrlStore(log)}
++	return &CrlChecker{crls: newCrlStoreWith(log, o)}
+ }
+ 
+ // Check checks cert, issued by issuer, against the CRL of its distribution
+diff --git a/sbitls/ldap.go b/sbitls/ldap.go
+index fb16d86..9762835 100644
+--- a/sbitls/ldap.go
++++ b/sbitls/ldap.go
+@@ -352,6 +352,18 @@ func ldapResult(op ber) (int, string, error) {
+ 	return code, string(parts[2].value), nil
+ }
+ 
++// ldapSuccess refuses an LDAPResult whose resultCode is not success.
++func ldapSuccess(op ber) error {
++	code, diagnostic, err := ldapResult(op)
++	if err != nil {
++		return err
++	}
++	if code != 0 {
++		return errors.New(strings.TrimSpace(fmt.Sprintf("result %d %s", code, diagnostic)))
++	}
++	return nil
++}
++
+ // expect reads the answer of the request id: the protocolOp with the tag
+ // given. A Notice of Disconnection (RFC 4511 cl. 4.4.1) is an error.
+ func (l *ldapReader) expect(id, tag int) (ber, error) {
+@@ -383,7 +395,7 @@ func (s *crlStore) fetchLdap(uri string, issuers []*x509.Certificate, now time.T
+ 	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), crlTimeout)
+ 	defer cancel()
+-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", u.addr)
++	conn, err := s.options.Dial(ctx, "tcp", u.addr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -400,8 +412,8 @@ func (s *crlStore) fetchLdap(uri string, issuers []*x509.Certificate, now time.T
+ 	if err != nil {
+ 		return nil, fmt.Errorf("bind: %w", err)
+ 	}
+-	if code, diagnostic, err := ldapResult(op); err != nil || code != 0 {
+-		return nil, fmt.Errorf("bind: result %d %s %v", code, diagnostic, err)
++	if err = ldapSuccess(op); err != nil {
++		return nil, fmt.Errorf("bind: %w", err)
+ 	}
+ 	if _, err = conn.Write(ldapSearch(u.dn, u.attribute)); err != nil {
+ 		return nil, err
+@@ -428,9 +440,8 @@ func (s *crlStore) fetchLdap(uri string, issuers []*x509.Certificate, now time.T
+ 			values = append(values, found...)
+ 		case 19: // SearchResultReference: not followed
+ 		case 5: // SearchResultDone
+-			code, diagnostic, err := ldapResult(op)
+-			if err != nil || code != 0 {
+-				return nil, fmt.Errorf("search: result %d %s %v", code, diagnostic, err)
++			if err = ldapSuccess(op); err != nil {
++				return nil, fmt.Errorf("search: %w", err)
+ 			}
+ 			done = true
+ 		default:
+diff --git a/sbitls/ldap_test.go b/sbitls/ldap_test.go
+index 7a389ef..ab35a78 100644
+--- a/sbitls/ldap_test.go
++++ b/sbitls/ldap_test.go
+@@ -3,6 +3,8 @@ package sbitls
+ import (
+ 	"bufio"
+ 	"bytes"
++	"context"
++	"crypto/tls"
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
+ 	"encoding/asn1"
+@@ -10,6 +12,8 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"net/http"
++	"net/http/httptest"
+ 	"net/url"
+ 	"os"
+ 	"os/exec"
+@@ -106,6 +110,7 @@ type testDirectory struct {
+ 	long      bool     // every length in the long form
+ 	bindCode  int      // the result of the bind
+ 	doneCode  int      // the result of the search
++	message   string   // the diagnosticMessage of both
+ 	entry     bool     // a SearchResultEntry before the SearchResultDone
+ 	values    [][]byte // the values of certificateRevocationList;binary in it
+ 	delay     time.Duration
+@@ -116,7 +121,7 @@ type testDirectory struct {
+ 	mu       sync.Mutex
+ 	requests []asn1.RawValue // the protocolOps, in order
+ 	ids      []int
+-	conns    int
++	peers    []string // the addresses of the readers, one per connection
+ }
+ 
+ func newTestDirectory(t *testing.T, setup func(*testDirectory)) *testDirectory {
+@@ -150,13 +155,13 @@ func (d *testDirectory) uri(dn string) string {
+ 
+ func (d *testDirectory) result(id byte, tag byte, code int) []byte {
+ 	return tlv(d.long, 0x30, tlv(d.long, 0x02, []byte{id}),
+-		tlv(d.long, tag, tlv(d.long, 0x0a, []byte{byte(code)}), tlv(d.long, 0x04), tlv(d.long, 0x04)))
++		tlv(d.long, tag, tlv(d.long, 0x0a, []byte{byte(code)}), tlv(d.long, 0x04), tlv(d.long, 0x04, []byte(d.message))))
+ }
+ 
+ func (d *testDirectory) serve(conn net.Conn) {
+ 	defer conn.Close() //nolint:errcheck
+ 	d.mu.Lock()
+-	d.conns++
++	d.peers = append(d.peers, conn.RemoteAddr().String())
+ 	d.mu.Unlock()
+ 	r := bufio.NewReader(conn)
+ 	for {
+@@ -340,7 +345,7 @@ func TestFetchLdap(t *testing.T) {
+ 	for _, c := range []struct {
+ 		name  string
+ 		setup func(*testDirectory)
+-		err   string
++		err   string // a part of the error
+ 	}{
+ 		{"only values that are not valid", func(d *testDirectory) { d.values = [][]byte{[]byte("not a CRL"), l.crl[:10]} }, "malformed"},
+ 		{"of another CA", func(d *testDirectory) {
+@@ -367,6 +372,9 @@ func TestFetchLdap(t *testing.T) {
+ 		{"high tag number", func(d *testDirectory) { d.answer = []byte{0x30, 0x06, 0x02, 0x01, 0x02, 0x7f, 0x01, 0x00} }, "high tag number"},
+ 		{"not an LDAPMessage", func(d *testDirectory) { d.answer = []byte{0x31, 0x00} }, "not a SEQUENCE"},
+ 		{"closed", func(d *testDirectory) { d.hangup = true }, "search: EOF"},
++		{"not an LDAPResult", func(d *testDirectory) {
++			d.answer = tlv(false, 0x30, []byte{0x02, 0x01, 0x02}, tlv(false, 0x65, []byte{0x0a, 0x01, 0x00}))
++		}, "search: not an LDAPResult"},
+ 	} {
+ 		t.Run(c.name, func(t *testing.T) {
+ 			d := newTestDirectory(t, c.setup)
+@@ -376,6 +384,18 @@ func TestFetchLdap(t *testing.T) {
+ 			}
+ 		})
+ 	}
++	// The whole text of a result that is not success, with and without the
++	// diagnosticMessage.
++	for want, setup := range map[string]func(*testDirectory){
++		"bind: result 49":                    func(d *testDirectory) { d.bindCode = 49 },
++		"bind: result 53 no bind":            func(d *testDirectory) { d.bindCode, d.message = 53, "no bind" },
++		"search: result 32":                  func(d *testDirectory) { d.doneCode = 32 },
++		"search: result 50 read only, later": func(d *testDirectory) { d.doneCode, d.message = 50, "read only, later" },
++	} {
++		if _, err := l.fetch(newTestDirectory(t, setup)); err == nil || err.Error() != want {
++			t.Errorf("error %q, want %q", err, want)
++		}
++	}
+ }
+ 
+ func TestFetchLdapLimits(t *testing.T) {
+@@ -564,6 +584,60 @@ func TestCrlByLdapThenHttp(t *testing.T) {
+ 	})
+ }
+ 
++// TestCrlCheckerDial: the CRL comes over the connections of Dial, by the
++// ldap:// and by the http:// name: here, from another address of the host, as
++// a UE does from the address of its PDU session.
++func TestCrlCheckerDial(t *testing.T) {
++	const source = "127.0.0.2"
++	ca := newCA(t, "CA")
++	crl := ca.crl(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
++	d := newTestDirectory(t, func(d *testDirectory) { d.values = [][]byte{crl} })
++	var mu sync.Mutex
++	var readers []string
++	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		readers = append(readers, r.RemoteAddr)
++		mu.Unlock()
++		_, _ = w.Write(crl)
++	}))
++	t.Cleanup(web.Close)
++	closed := &testDirectory{addr: closedAddr(t)}
++	state := func(serial int64, directory *testDirectory) tls.ConnectionState {
++		cert := ca.issuePoints(t, serial, serverId, []string{directory.uri("CN=CA"), web.URL + "/ca.crl"})
++		return tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert.cert, ca.cert}}}
++	}
++	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}}
++	checker := NewCrlCheckerWith(nil, CrlCheckerOptions{Dial: dialer.DialContext})
++	from := func(addrs []string) bool {
++		return len(addrs) == 1 && strings.HasPrefix(addrs[0], source+":")
++	}
++	if err := checker.VerifyServer(state(1, d)); err != nil {
++		t.Fatalf("by LDAP: %v", err)
++	}
++	d.mu.Lock()
++	peers := d.peers
++	d.mu.Unlock()
++	if !from(peers) || len(readers) != 0 {
++		t.Errorf("readers by LDAP %v, by HTTP %v, want one from %s by LDAP", peers, readers, source)
++	}
++	if err := checker.VerifyServer(state(2, closed)); err != nil {
++		t.Fatalf("by HTTP: %v", err)
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if !from(readers) {
++		t.Errorf("readers by HTTP %v, want one from %s", readers, source)
++	}
++	// Without a connection, no CRL, by either name.
++	refused := errors.New("no PDU session")
++	checker = NewCrlCheckerWith(nil, CrlCheckerOptions{
++		Dial: func(context.Context, string, string) (net.Conn, error) { return nil, refused },
++	})
++	if err := checker.VerifyServer(state(3, d)); err == nil || strings.Count(err.Error(), refused.Error()) != 2 {
++		t.Errorf("without a connection: %v", err)
++	}
++}
++
+ func closedAddr(t *testing.T) string {
+ 	t.Helper()
+ 	ln, err := net.Listen("tcp", "127.0.0.1:0")
+diff --git a/sbitls/ocsp_test.go b/sbitls/ocsp_test.go
+index 2a39b9a..b3c380c 100644
+--- a/sbitls/ocsp_test.go
++++ b/sbitls/ocsp_test.go
+@@ -1178,3 +1178,44 @@ func TestCrlCheckerResponse(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// TestCrlCheckerResponseOption: with Response, the status and the nextUpdate
++// of each valid response go to it and not to the log; an invalid one stays in
++// the log.
++func TestCrlCheckerResponseOption(t *testing.T) {
++	l := newOCSPLab(t)
++	cert := l.certificate(t, 1, serverId, false)
++	next := time.Now().Add(30 * time.Minute).UTC().Truncate(time.Second)
++	log := &logBuffer{}
++	var told []string
++	checker := NewCrlCheckerWith(log, CrlCheckerOptions{Response: func(status string, nextUpdate time.Time) {
++		told = append(told, status)
++		if !nextUpdate.Equal(next) {
++			t.Errorf("nextUpdate %s, want %s", nextUpdate, next)
++		}
++	}})
++	for _, c := range []struct {
++		options responseOptions
++		refused bool
++	}{
++		{responseOptions{}, false},
++		{responseOptions{status: ocsp.Revoked}, true},
++		{responseOptions{status: ocsp.Unknown}, false}, // the CRL accepts
++		{responseOptions{badSignature: true}, false},   // the CRL accepts
++	} {
++		c.options.nextUpdate = next
++		err := checker.VerifyServer(tls.ConnectionState{
++			VerifiedChains: [][]*x509.Certificate{{cert.cert, l.ca.cert}},
++			OCSPResponse:   buildResponse(t, l.ca, cert.cert, c.options),
++		})
++		if (err != nil) != c.refused {
++			t.Errorf("%+v: %v", c.options, err)
++		}
++	}
++	if fmt.Sprint(told) != "[good revoked unknown]" {
++		t.Errorf("told %v", told)
++	}
++	if log.has("OCSP good") || log.has("OCSP revoked") || log.has("OCSP unknown") || log.count("OCSP response invalid (") != 1 {
++		t.Errorf("log %s", log)
++	}
++}

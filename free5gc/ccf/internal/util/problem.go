@@ -23,8 +23,13 @@ const (
 	CauseResourceURIStructureNotFound = "RESOURCE_URI_STRUCTURE_NOT_FOUND"
 	CauseIncorrectLength              = "INCORRECT_LENGTH"
 	CauseMaxJSONSizeExceeded          = "MAX_JSON_SIZE_EXCEEDED"
+	CauseSubscriptionNotFound         = "SUBSCRIPTION_NOT_FOUND"
 	CauseSystemFailure                = "SYSTEM_FAILURE"
 )
+
+// ProblemKey is the key of the ProblemDetails of a refused request in the gin
+// context, for the log of the refusals.
+const ProblemKey = "ccf-problem"
 
 // ProblemContentType is the media type of ProblemDetails (TS 29.122
 // table 5.2.6-1 NOTE 2).
@@ -55,6 +60,7 @@ func WriteProblem(c *gin.Context, pd *models.ProblemDetails) {
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
+	c.Set(ProblemKey, pd)
 	c.Data(int(pd.Status), ProblemContentType, body)
 	c.Abort()
 }

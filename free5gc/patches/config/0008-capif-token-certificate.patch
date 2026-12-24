@@ -1,0 +1,13 @@
+diff --git a/nefcfg.yaml b/nefcfg.yaml
+index 58861a6..b421054 100644
+--- a/nefcfg.yaml
++++ b/nefcfg.yaml
+@@ -42,7 +42,7 @@ configuration:
+     ccfUri: https://ccf.5gc.mnc093.mcc208.3gppnetwork.org:8020 # internal interface of the CCF, CAPIF-3/4, mutual TLS
+     apfId: nef-apf
+     aefId: nef-aef
+-    tokenPublicKey: cert/ccf-token.pub.pem # checks the access tokens of the CCF, ES256 (TS 33.122 cl. 6.5.2.3 step 7)
++    tokenCertificate: cert/ccf-token.pem # checks the access tokens of the CCF, ES256 (TS 33.122 cl. 6.5.2.3 step 7), and their x5t#S256 (TS 33.210 cl. 6.3.3.4); issued by invokerCa
+     interface: # published for 3gpp-akma (CAPIF-2e)
+       fqdn: nef.5gc.mnc093.mcc208.3gppnetwork.org
+       port: 8000

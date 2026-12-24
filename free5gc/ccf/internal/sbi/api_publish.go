@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	ccf_context "github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/context"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/logger"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/util"
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/pkg/factory"
@@ -29,6 +30,25 @@ func (s *Server) provider(c *gin.Context) (factory.Provider, bool) {
 	if c.Request.TLS != nil {
 		if client, known := s.clientProvider(c); !known || client.ApfId != p.ApfId {
 			util.WriteProblem(c, util.Problem(http.StatusForbidden, "", "the client certificate is of another API provider"))
+			return p, false
+		}
+	}
+	return p, true
+}
+
+// aefProvider answers 403 unless aefId is an API exposing function of the
+// configuration and the client is its API provider: the NF instance of its
+// certificate (TS 33.122 cl. 6.6). Without TLS on CAPIF-3/4, the CCF
+// recognizes it by the internal interface.
+func (s *Server) aefProvider(c *gin.Context, aefId string) (factory.Provider, bool) {
+	p, ok := s.Config().ProviderOfAef(aefId)
+	if !ok {
+		forbidden(c, "unknown API exposing function")
+		return p, false
+	}
+	if c.Request.TLS != nil {
+		if client, known := s.clientProvider(c); !known || client.ApfId != p.ApfId {
+			forbidden(c, "the client certificate is of another API provider")
 			return p, false
 		}
 	}
@@ -75,9 +95,19 @@ func (s *Server) HTTPPublish(c *gin.Context) {
 	}
 	logger.CapifLog.Infof("%s published by %s as %s, AEF %s", stored.ApiName, p.ApfId, stored.ApiId,
 		strings.Join(aefs, ", "))
-	if len(replaced) > 0 {
-		logger.CapifLog.Infof("%s replaces %s", stored.ApiId, strings.Join(replaced, ", "))
+	ids := make([]string, len(replaced))
+	for i, r := range replaced {
+		ids[i] = r.Description.ApiId
 	}
+	if len(replaced) > 0 {
+		logger.CapifLog.Infof("%s replaces %s", stored.ApiId, strings.Join(ids, ", "))
+	}
+	// The API identifiers replaced are unavailable, the new one available.
+	for _, r := range replaced {
+		s.Context().ApiEvent(models.CapifEvent_SERVICE_API_UNAVAILABLE, r)
+	}
+	s.Context().ApiEvent(models.CapifEvent_SERVICE_API_AVAILABLE,
+		ccf_context.PublishedAPI{ApfId: p.ApfId, Description: stored})
 }
 
 // checkServiceAPI checks a service API to publish (TS 29.222 tables
@@ -178,10 +208,12 @@ func (s *Server) HTTPUnpublish(c *gin.Context) {
 		return
 	}
 	id := c.Param("serviceApiId")
-	if !s.Context().Unpublish(p.ApfId, id) {
+	api, ok := s.Context().Unpublish(p.ApfId, id)
+	if !ok {
 		util.WriteProblem(c, util.Problem(http.StatusNotFound, "", "unknown service API"))
 		return
 	}
 	c.Status(http.StatusNoContent)
 	logger.CapifLog.Infof("Service API %s unpublished by %s", id, p.ApfId)
+	s.Context().ApiEvent(models.CapifEvent_SERVICE_API_UNAVAILABLE, api)
 }

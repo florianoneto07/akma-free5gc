@@ -21,6 +21,8 @@ const (
 	CauseIncorrectLength              = "INCORRECT_LENGTH"
 	CauseMaxJSONSizeExceeded          = "MAX_JSON_SIZE_EXCEEDED"
 	CauseSystemFailure                = "SYSTEM_FAILURE"
+	CauseInboundServerError           = "INBOUND_SERVER_ERROR"
+	CauseTimedOutRequest              = "TIMED_OUT_REQUEST"
 
 	CauseKAkmaNotPresent     = "K_AKMA_NOT_PRESENT"
 	CauseAkmaContextNotFound = "AKMA_CONTEXT_NOT_FOUND"

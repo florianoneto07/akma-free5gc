@@ -22,10 +22,10 @@ The AAnF is not in this list: it is a new NF (`free5gc/aanf/`, [aanf.md](aanf.md
 | F7 | UDM | sends neither `akmaInd` nor `routingId` | fixed, `udm/0001` |
 | F8 | AUSF | neither derives K_AKMA nor registers at the AAnF | fixed, `ausf/0001` |
 | F9 | web console | no `akmaAllowed` and `routingId`; editing drops them | worked around with a script |
-| F10 | UDM | `id-translation-result` only maps GPSI to SUPI | open |
+| F10 | UDM | `id-translation-result` only maps GPSI to SUPI | fixed, `udm/0005` |
 | F11 | NEF | no `3gpp-akma` API | fixed, `nef/0001` |
 | F12 | NEF | 401 of the OAuth2 middleware without `ProblemDetails` or `WWW-Authenticate` | fixed, `openapi/0006`, in every NF |
-| F13 | NEF | AF-facing APIs without CAPIF and without mutual TLS | fixed, the CCF of this repository, `nef/0002`, `nef/0003` and `nef/0005` |
+| F13 | NEF | AF-facing APIs without CAPIF and without mutual TLS | fixed, the CCF of this repository, `nef/0002`, `0003`, `0005`, `0008` and `0010` to `0012` |
 | F14 | NEF | asks for the `nnrf-nfm` token with the wrong target type and does not deregister | fixed, `nef/0004` |
 | F15 | NRF | `complexQuery` without `routing-indicator` for `AANF` | open |
 | F16 | `openapi` | no models for the primary authentication triggered by the home network | fixed, `openapi/0003` |
@@ -33,7 +33,7 @@ The AAnF is not in this list: it is a new NF (`free5gc/aanf/`, [aanf.md](aanf.md
 | F18 | AMF | no callback for the re-authentication notification | fixed, `amf/0001` |
 | F19 | AMF | does not run the primary authentication the home network asks for | fixed, `amf/0001` |
 | F20 | AMF, UDM | the AMF requires an access token on notifications; the UDM sends the deregistration one with the wrong scope | open; the new notification goes without a token |
-| F21 | `openapi` | the SBI client neither checks the server nor presents a certificate | fixed, `openapi/0005` |
+| F21 | `openapi` | the SBI client neither checks the server nor presents a certificate | fixed, `openapi/0005`; OCSP and the CRL over LDAPv3, `openapi/0012` and `0013` |
 | F22 | `util` | the NFs write the secrets of the TLS sessions to a file | fixed, `util/0001` |
 | F23 | NRF, `openapi` | access tokens in `RS512`, outside the JWS profile | fixed, `nrf/0005` and `openapi/0006` |
 | F24 | every NF, `openapi` | profiles without `fqdn`, URIs built from addresses | fixed, the `*-sbi-tls` and `*-fqdn-required` patches and `openapi/0005`; `apiPrefix` still carries the whole URI |
@@ -44,13 +44,17 @@ The AAnF is not in this list: it is a new NF (`free5gc/aanf/`, [aanf.md](aanf.md
 | F29 | every NF, NRF | no heart-beat | done in the AAnF; open in the free5GC NFs and in the NRF |
 | F30 | UDM | no `ROAMING_STATUS` event by SUPI | open |
 | F31 | every NF, `openapi` | no `User-Agent` with the NF type, no `Server` on error answers, no `3gpp-Sbi-*` headers | partly: the requests of the AUSF and of the NEF to the AAnF, the AAnF, and the token request of every NF (`ausf/0004`, `nef/0006`, `openapi/0008`) |
+| F32 | `nas`, UDM | only SUPIs of type IMSI: a SUCI in NAI format is not de-concealed, and the GLI and GCI types are not read | open; the code of this repository takes the four types |
+| F33 | UDR | identity data with one GPSI per SUPI, without `allowedAfIds` or the GPSIs per AF | fixed, `udr/0003` and, for `openapi` v1.2.4, `openapi/0010` |
+| F34 | web console | GPSI of type MSISDN only; when the field is left blank, it stores `msisdn-` with no digits | open; the UDM ignores an invalid GPSI, and `provision-gpsi.sh` stores the other ones |
 
-**Checked against free5GC v4.3.0.** The patches here are for v4.2.3. On 28 October 2026 items F1 to F20 were checked again in free5GC v4.3.0 (30 September 2026: NRF `4522e4a9`, UDM `ba18ef3b`, AUSF `b693e38a`, AMF `9fc0ac3f`, NEF `6cd30f51`, web console `c40b94b6`, `openapi` v1.3.0). All twenty are still there. For F5, the claims model of `openapi` declares `Exp` and `Aud` with the same JSON names as the `jwt.RegisteredClaims` it embeds; the outer fields win, so `golang-jwt/jwt` v5 finds no `exp` or `aud` to check.
+### In free5GC v4.3.0
 
-On 8 November 2026 items F21 to F31 were checked in the same release, with the SMF at `1c9d7662`, the PCF at `eb57557f`, the UDR at `db69aa0e`, the NSSF at `c1092f6f`, the CHF at `4e06244b`, the BSF at `504e4001` and the new SCP at `04d79c73`, all with `openapi` v1.3.0 and `util` v1.4.0. All eleven are still there:
+The patches here are for v4.2.3. free5GC v4.3.0 (30 September 2026) is the latest release, and every item is still in it, except the `openapi` part of F33. The versions read: NRF `4522e4a9`, UDM `ba18ef3b`, AUSF `b693e38a`, AMF `9fc0ac3f`, NEF `6cd30f51`, SMF `1c9d7662`, PCF `eb57557f`, UDR `db69aa0e`, NSSF `c1092f6f`, CHF `4e06244b`, BSF `504e4001`, the new SCP `04d79c73`, web console `c40b94b6`, `openapi` v1.3.0, `util` v1.4.0 and `nas` v1.3.0. F1 to F20 were read on 28 October 2026, F21 to F31 on 8 November, F10, F33 and F34 on 1 December, and F32 on 23 December. For F5, the claims model of `openapi` declares `Exp` and `Aud` with the same JSON names as the `jwt.RegisteredClaims` it embeds; the outer fields win, so `golang-jwt/jwt` v5 finds no `exp` or `aud` to check.
 
 | Item | In v4.3.0 |
 |---|---|
+| F10 | `GetIdTranslationResultProcedure` still puts the `ueId` it got in `gpsi`, which with a SUPI is the SUPI itself, and still goes on without a `return` when it gets no token for the UDR |
 | F21 | `NewHttp2Client` (`client.go`) still sets `InsecureSkipVerify: true` and presents no client certificate; the IMS client of the UDR goes through the same `CallAPI`. With `oauth: true` and `https`, the NRF still requires the client certificate (`configureOAuthMutualTLS`) |
 | F22 | `httpwrapper.NewHttp2Server` still sets `KeyLogWriter` when it gets the path, and the NFs and the metrics server get it from `-l` |
 | F23 | the NRF still signs with `RS512`, without `kid`; `VerifyOAuth` still accepts `RS512` only |
@@ -62,6 +66,29 @@ On 8 November 2026 items F21 to F31 were checked in the same release, with the S
 | F29 | no NF calls `UpdateNFInstance` on its own profile; the NRF only checks the range of `heartBeatTimer` (1 to 3600 s) and suspends no NF |
 | F30 | `CreateEeSubscriptionProcedure` still accepts only `msisdn-`, `extid-`, `extgroupid-` and `anyUE`, with 400 `MANDATORY_IE_INCORRECT` for the rest; the UDM makes no event report: `notifier.go` only has data change and deregistration |
 | F31 | no NF calls `SetUserAgent`, and the generated clients send `OpenAPI-Generator/1.0.0/go`; no NF sets `Server`; no NF handles `3gpp-Sbi-*`, and only the generated clients read `3gpp-Sbi-Target-Nf-Id` on 307 and 308. The SCP, new in v4.3.0, does not handle these headers either |
+| F32 | `nas` v1.3.0 keeps the NAI of SUPI types 1 to 3 (`SUCINAI`, `ie/5gs_mobile_identity.go`), but `SUCIStr` does not use it: for the three it returns `suci-0---0000-0-0-`, and the AMF refuses the registration with *"empty plmnId"*. `ToSupi` of the UDM has not changed |
+| F33 | `GetIdentityDataProcedure` still builds `IdentityData` with only the `gpsi` and the `ueId` of one document. `openapi` v1.3.0 already has `afIdGpsis` and `mtcProviderGpsis` |
+| F34 | the frontend still sends ``gpsis: [`msisdn-${subscription.gpsi ?? ""}`]`` (`frontend/src/lib/dtos/subscription.ts`), and the backend stores the empty `msisdn-` in `identityData` |
+
+### In the `main` branches (23 December 2026)
+
+The `main` branches have moved since v4.3.0, so the thirty-four items were read there too: `nrf` `daceecf5`, `udm` `0761bf72`, `ausf` `9fa00e31`, `amf` `0bdf37f0`, `nef` `b2910db5`, `udr` `c86b5e3a`, `smf` `e5ee9313`, `pcf` `8570b74e`, `nssf` `ce320cf2`, `chf` `42fb3bc8`, `bsf` `aae0e27f`, `scp` `3872c3e4`, `openapi` `e05c0003`, `util` `a14766fe`, `nas` `ff5ea673`, `webconsole` `9caec660` and `free5gc` `780b3f35`. Seven are fixed there and six in part. The other twenty-one are still there: F1, F4, F6 to F11, F15 to F19, F22, F23, F27, F28, F30 and F32 to F34.
+
+| Item | In `main` |
+|---|---|
+| F2 | in part: discovery accepts every NF type, `AANF` included (`validNfType`); the `routing-indicator` filter still handles only AUSF and UDM, and is ignored for `AANF` |
+| F3 | fixed: `tokenAudience` puts the instance or the type of the producer in `aud` (`access_token.go`) |
+| F5 | fixed: `VerifyOAuth` requires `exp`, `iss` and `aud` (`oauth/oauth.go`) |
+| F12 | in part: `3gpp-traffic-influence` and `3gpp-pfd-management` of the NEF answer 401 with `ProblemDetails` and `WWW-Authenticate` (`authorizeAFResource`), without `error="invalid_token"`; the other APIs and NFs still answer `{"error": …}` |
+| F13 | in part: in the same two APIs, the `sub` of the token has to be the owner of the resource (`AFResourceOwners`). Still no CAPIF and no mutual TLS, and the token is still the one of the NRF |
+| F14 | fixed: `GetTokenCtxForNRF` |
+| F20 | fixed: the callbacks of the AMF ask for no token, and the UDM sends the deregistration notification without one |
+| F21 | in part: `sbi.tls.verify` turns on the check of the server certificate, off by default and with the CAs of the system; still no client certificate, CRL or OCSP |
+| F24 | fixed: every NF registers its `fqdn`, the consumers build the URI with it (`util/serviceuri`), and the NRF refuses a profile with `https` and no `fqdn` |
+| F25 | in part: with `https`, the NRF checks the certificate of the TLS session (`verifiedClientCertificate`); the ones it makes still have the old profile |
+| F26 | fixed: `iss` and the URI of the certificate of the NRF carry its NF instance ID |
+| F29 | fixed: every NF sends the heart-beat (`util/nfheartbeat`), and the NRF suspends the ones that stop (`SuspendStaleNfProfiles`) |
+| F31 | in part: only the SCP reads `3gpp-Sbi-Callback` and the discovery headers it uses, and sets `Server`, with its address in place of the NF instance ID |
 
 ### By repository
 
@@ -70,14 +97,16 @@ One issue or pull request per repository of `github.com/free5gc`:
 | Repository | Items | Patches here |
 |---|---|---|
 | `nrf` | F1, F2, F3, F4, F15, F23, F24, F25, F26, F27, F28, F29, F31 | `nrf/0001` to `0003` (F1 to F3); `nrf/0004` (F24); `nrf/0005` (F4, F23, F25, F26); `nrf/0006` (F27, F28); `nrf/0007` (F24, the FQDN required) |
-| `openapi` | F5, F6, F16, F21, F23, F24, F25, F31 | `openapi/0001` to `0003` (F6, F16); `openapi/0004`, the CAPIF models and clients (F13); `openapi/0005` (F21, F24); `openapi/0006` (F5, F12, F23); `openapi/0007` (F13); `openapi/0008` (F28, F31) |
+| `openapi` | F5, F6, F16, F21, F23, F24, F25, F31, F33 (v1.2.4 only) | `openapi/0001` to `0003` (F6, F16); `openapi/0004` and `0011`, the CAPIF models and clients (F13); `openapi/0005` (F21, F24); `openapi/0006` (F5, F12, F23); `openapi/0007` and `0009` (F13); `openapi/0008` (F28, F31); `openapi/0010` (F33); `openapi/0012` to `0014`, OCSP and the CRL over LDAPv3 (F21) |
 | `util` | F22 | `util/0001` |
-| `udm` | F7, F10, F17, F20 (deregistration notification), F24, F29, F30, F31 | `udm/0001`, `udm/0002` (F7, F17); `udm/0003`, `udm/0004` (F24) |
-| `ausf` | F8, F24, F29, F31 | `ausf/0001` (F8); `ausf/0002`, `ausf/0005` (F24); `ausf/0003` (F4); `ausf/0004` (F31, towards the AAnF) |
+| `udm` | F7, F10, F17, F20 (deregistration notification), F24, F29, F30, F31, F32 | `udm/0001`, `udm/0002` (F7, F17); `udm/0003`, `udm/0004` (F24); `udm/0005` (F10) |
+| `ausf` | F8, F24, F29, F31 | `ausf/0001` (F8); `ausf/0002`, `ausf/0005` (F24); `ausf/0003` (F4); `ausf/0004` (F31, towards the AAnF); `ausf/0006` (F8, the A-KID of the SUPIs in NAI format) |
 | `amf` | F18, F19, F20 (token check on callbacks), F24, F29, F31 | `amf/0001` (F18, F19); `amf/0002`, `amf/0003` (F24) |
-| `nef` | F11, F12, F13, F14, F24, F29, F31 | `nef/0001` (F11); `nef/0002`, `nef/0005` (F13); `nef/0003`, `nef/0007` (F13, F24); `nef/0004` (F4, F14); `nef/0006` (F31, towards the AAnF) |
-| `smf`, `pcf`, `udr`, `nssf`, `chf`, `bsf` | F24, F29, F31 | `<nf>/0001`, `<nf>/0002` (F24) |
-| `webconsole` | F9 | none; `free5gc/scripts/provision-akma-subscriber.sh` works around it |
+| `nef` | F11, F12, F13, F14, F24, F29, F31 | `nef/0001` (F11); `nef/0002`, `0005`, `0008` and `0010` to `0012` (F13); `nef/0003`, `nef/0007` (F13, F24); `nef/0004` (F4, F14); `nef/0006` (F31, towards the AAnF); `nef/0009` (F11, the GPSI for the external AF) |
+| `udr` | F24, F29, F31, F33 | `udr/0001`, `udr/0002` (F24); `udr/0003` (F33) |
+| `smf`, `pcf`, `nssf`, `chf`, `bsf` | F24, F29, F31 | `<nf>/0001`, `<nf>/0002` (F24) |
+| `nas` | F32 | none |
+| `webconsole` | F9, F34 | none; `provision-akma-subscriber.sh` and `provision-gpsi.sh`, in `free5gc/scripts/`, work around them |
 | `free5gc` (configuration, `run.sh`, test bench) | the integration changes at the end | `config/`, `run/`, `test/` |
 
 ---
@@ -153,7 +182,7 @@ One issue or pull request per repository of `github.com/free5gc`:
 
   Derivations in TS 33.535 A.2 and A.3.
 - **How.** The AUSF derives K_AKMA and the A-TID when the primary authentication succeeds, builds the A-KID with the RID of the UDM, and registers them at the AAnF found through the NRF.
-- **Here.** `free5gc/patches/ausf/0001-akma-anchor-key-register.patch`. The registration runs apart from the answer to the AMF: the specification does not make the primary authentication wait for it, and an AAnF that is down only shows in the log.
+- **Here.** `free5gc/patches/ausf/0001-akma-anchor-key-register.patch`. The registration runs apart from the answer to the AMF: the specification does not make the primary authentication wait for it, and an AAnF that is down only shows in the log. `ausf/0006` builds the K_AKMA and the A-KID of the four SUPI types, IMSI, NSI, GCI and GLI (TS 33.501 Annex A.7.0); free5GC itself only authenticates IMSIs (F32).
 
 ## F9 — The web console has no AKMA subscription data
 
@@ -164,10 +193,13 @@ One issue or pull request per repository of `github.com/free5gc`:
 
 ## F10 — The UDM only maps GPSI to SUPI
 
-- **free5GC today.** `GetIdTranslationResultProcedure` (`internal/sbi/processor/subscriber_data_management.go`) always treats `ueId` as a GPSI and returns the SUPI.
-- **Specification.** TS 29.503 cl. 5.2.2.2.10: the consumer (*"e.g. NEF, AAnF"*) gets *"the SUPI/GPSI that corresponds to the provided GPSI/SUPI"*; `ueId` *"shall be a SUPI or GPSI"*. TS 33.535 cl. 6.3 step 5: by local policy, the NEF maps the SUPI to a GPSI with `Nudm_SubscriberDataManagement` to send it to the external AF.
-- **How.** With a SUPI in `ueId`, the UDM returns the GPSI of the subscriber (MSISDN or external identifier), taking the AF into account when its parameters come in (`af-id` and others).
-- **Here.** Open. The NEF never returns a GPSI, which the specification allows (*"optionally"*).
+- **free5GC today.** `GetIdTranslationResultProcedure` (`internal/sbi/processor/subscriber_data_management.go`) always treats `ueId` as a GPSI and returns the SUPI. With a SUPI in `ueId`, it answers 200 with that same SUPI in `gpsi`. It ignores `af-id`, `requested-gpsi-type` and `supported-features`, and when it gets no token for the UDR it answers and goes on, without a `return`.
+- **Specification.**
+  - TS 29.503 cl. 5.2.2.2.10: the consumer (*"e.g. NEF, AAnF"*) gets *"the SUPI/GPSI that corresponds to the provided GPSI/SUPI"*; `ueId` *"shall be a SUPI or GPSI"*; with `af-id`, *"the UDM shall take the provided AF specific information into account to determine the GPSI to be returned for the UE"*.
+  - TS 29.503 table 6.1.6.2.18-1: `gpsi` *"shall be present if a valid GPSI value is available"*. Table 6.1.3.12.3.1-1, `requested-gpsi-type`: with a GPSI in `ueId`, *"the UDM returns the GPSI type that was not used in ueId, if available"*.
+  - TS 33.535 cl. 6.2.1 step 3 and cl. 6.3 step 5: by local policy, the AAnF gets the GPSI of the UE from the UDM for an internal AF, and the NEF for an external one.
+- **How.** With a SUPI in `ueId`, the UDM returns the GPSI of the subscriber (MSISDN or external identifier), taking `af-id` into account, and answers `403 AF_NOT_ALLOWED` to an AF the UDR does not allow. With a GPSI in `ueId`, it returns the SUPI and, in `gpsi`, the GPSI of the other type.
+- **Here.** Fixed by `udm/0005`, on the identity data of F33. A GPSI out of the formats of TS 29.571 is not returned (F34). The AAnF ([aanf.md](aanf.md)) and the NEF ([nef-akma-api.md](nef-akma-api.md)) give the GPSI to the AFs of their policies.
 
 ## F11 — The NEF has no `3gpp-akma` API
 
@@ -207,10 +239,14 @@ One issue or pull request per repository of `github.com/free5gc`:
     - the NEF also acts as the API exposing function, checking the token as TS 29.522 cl. 7.2 says;
     - the AF acts as the API invoker: it onboards at the CCF (`CAPIF_API_Invoker_Management_API`), discovers the API (`Discover_Service_API`, cl. 5.2) and gets the token at `{apiRoot}/capif-security/v1/securities/{securityId}/token` (cl. 5.6.2.3; TS 33.122 cl. 6.5.2.3).
 - **Here.** Fixed with CAPIF and mutual TLS ([capif.md](capif.md), [nef-akma-api.md](nef-akma-api.md)):
-  - the CCF of this repository (`free5gc/ccf/`), with the CAPIF models and clients of `openapi/0004` and `0007`;
+  - the CCF of this repository (`free5gc/ccf/`), with the CAPIF models and clients of `openapi/0004`, `0007` and `0011`;
   - `nef/0002`: the NEF publishes `3gpp-akma` at the CCF and checks its tokens;
   - `nef/0003`: the AF-facing APIs over mutual TLS, with the CA of the CCF for the client certificates of the invokers;
-  - `nef/0005`: the client certificate bound to the token and to `check-authentication`, and `allowNrfTokens: false`, so that `3gpp-akma` only accepts the tokens of the CCF.
+  - `nef/0005`: the client certificate bound to the token and to `check-authentication`, and `allowNrfTokens: false`, so that `3gpp-akma` only accepts the tokens of the CCF;
+  - `nef/0008`, with `openapi/0009`: the certificate that signs the tokens of the CCF, with its chain, `extendedKeyUsage` and CRL, and the `kid` and `x5t#S256` of each token;
+  - `nef/0010`: the NEF subscribes to the events of the CCF. When an invoker offboards, it deletes the data of the invoker, refuses its tokens and closes its TLS connections (TS 33.122 cl. 6.8 steps 7 to 10);
+  - `nef/0011`: the revocation of the authorization of an invoker, asked by the NEF when the invoker goes over the usage limit, or by the CCF (TS 23.222 cl. 8.23; TS 29.222 cl. 5.6.2.5 and 6.2.2.3);
+  - `nef/0012`: a log of each request for K_AF at the CCF, without K_AF and without the GPSI (TS 23.222 cl. 8.19; TS 29.222 cl. 5.8).
 
 ## F14 — The NEF asks for the `nnrf-nfm` token with the wrong target type
 
@@ -297,8 +333,13 @@ One issue or pull request per repository of `github.com/free5gc`:
   - TS 33.501 cl. 13.1.0: *"All network functions shall support mutually authenticated TLS and HTTPS"*; *"Network functions shall support both server-side and client-side certificates."*; *"TLS clients shall include the SNI extension as specified in RFC 9113"*.
   - TS 33.501 cl. 13.3.2.1: *"If the PLMN uses token-based authorization, the network shall use protection at the transport layer as described in clause 13.1."*
   - TS 33.310 cl. 6.3.1: *"Validity of certificates received from the TLS entity shall be verified by CRLs or OCSP responses"*.
-- **How.** The client checks the server certificate: the CA of the operator, the name of the URI (the DNS-ID) or the address, and revocation. It presents the certificate of the NF and sends the SNI when the URI has a name. The TLS profile is the one of TS 33.210 cl. 6.2, with the restrictions of RFC 9113 cl. 9.2.
-- **Here.** Fixed by `openapi/0005`: the package `sbitls` and the client ([sbi-tls.md](sbi-tls.md)).
+  - TS 33.310 cl. 6.1a: *"CRL retrieval with LDAPv3 (RFC 4510 [67], RFC 4517 [68], RFC 4523 [69], RFC 4512 [70]) shall be supported as the primary method."*
+  - TS 33.310 cl. 6.1.1: *"OCSP as specified in subclause 6.1b should be supported for certificate revocation verification."* TS 33.210 cl. 6.2.2 and 6.2.3: OCSP stapling *"should be supported"*, in TLS 1.3 and in TLS 1.2.
+- **How.** The client checks the server certificate: the CA of the operator, the name of the URI (the DNS-ID) or the address, and revocation. It presents the certificate of the NF and sends the SNI when the URI has a name. The TLS profile is the one of TS 33.210 cl. 6.2, with the restrictions of RFC 9113 cl. 9.2. Revocation comes from the OCSP response the other end staples, or from the CRL, over LDAPv3 first and over HTTP otherwise.
+- **Here.** Fixed ([sbi-tls.md](sbi-tls.md)):
+  - `openapi/0005`: the package `sbitls` and the client;
+  - `openapi/0012`: each NF gets the OCSP response of its own certificate and staples it, as a server and, in TLS 1.3, as a client. The response of the other end is checked before the CRL, with the TLS feature extension of RFC 7633;
+  - `openapi/0013`: the CRL over LDAPv3, before HTTP.
 
 ## F22 — The NFs write the secrets of the TLS sessions to a file
 
@@ -410,6 +451,36 @@ One issue or pull request per repository of `github.com/free5gc`:
 - **How.** Each NF sends the `User-Agent` with its type and sets `Server` on error answers, in the form of the table. In direct communication, it handles the headers of table 5.2.3.2.1-1 as the table says: `3gpp-Sbi-Callback` on event notifications, `3gpp-Sbi-NF-Peer-Info` on requests and answers, and `3gpp-Sbi-Message-Priority` when there is a priority to pass on.
 - **Here.** Partly: `User-Agent` and `3gpp-Sbi-NF-Peer-Info` on the requests of the AUSF and of the NEF to the AAnF (`ausf/0004`, `nef/0006`) and on those of the AAnF; `Server` and `3gpp-Sbi-NF-Peer-Info` on the answers of the AAnF; `User-Agent` on the token request of every NF (`openapi/0008`). The CCF is not an NF type, and the CAPIF APIs follow TS 29.122 cl. 5.2.8. The rest applies to every NF of free5GC and stays open.
 
+## F32 — Only SUPIs of type IMSI
+
+- **free5GC today.** In v4.2.3:
+  - the NAS library (`nas` v1.2.3, `nasConvert.SuciToStringWithError`) turns a SUCI in NAI format (SUPI type 1) into `nai-1-<the octets in hexadecimal>`, not into the NAI; types 2 (GLI) and 3 (GCI) go down the path of the IMSI;
+  - `ToSupi` of the UDM (`pkg/suci/suci.go`) only knows types 0 and 1. It refuses `suci-1-…` with *"unsupported suciType NAI"*, lets any string that starts with `imsi-` or `nai-` through as a SUPI, and refuses `gci-` and `gli-` (*"unknown suci"*). The code has *"TODO: suci-1(SUPI type: NAI)"*.
+
+  End to end, only a UE with an IMSI authenticates.
+- **Specification.**
+  - TS 23.003 cl. 2.2A: the SUPI can be an IMSI, a Network Specific Identifier (NSI), a Global Cable Identifier (GCI) or a Global Line Identifier (GLI), the last three as a NAI (cl. 28.7.2, 28.15.2 and 28.16.2).
+  - TS 23.003 cl. 2.2B: in the SUCI, *"SUPI Type, consisting in a value in the range 0 to 7"*, with 0 IMSI, 1 NSI, 2 GLI and 3 GCI. For the last three, the Home Network Identifier is a domain name, and cl. 28.7.3, 28.15.5 and 28.16.5 give the SUCI as a NAI, *"type<supi type>.rid<routing indicator>.schid<protection scheme id>.userid<…>"*.
+  - TS 33.501 Annex A.7.0: P0 of the KDF for the four types.
+- **How.** The NAS library reads the SUCI in NAI format as a NAI. The UDM de-conceals the four types and returns `nai-`, `gci-` or `gli-` with the NAI of the SUPI.
+- **Here.** Open in free5GC: the test bed only has IMSIs. The code of this repository takes the four types: the library `shared/akma`, `ausf/0006`, the AAnF and the `seed` tool.
+
+## F33 — The UDR returns one GPSI per SUPI
+
+- **free5GC today.** `GetIdentityDataProcedure` (`internal/sbi/processor/query_identity_data_by_supi_or_gpsi_document.go`) reads one document of `subscriptionData.identityData`, the first with the `gpsi` or the `ueId` asked for, and builds the `IdentityData` with these two fields only: `supiList` and `gpsiList` with one element each. It returns neither `allowedAfIds` nor the GPSIs per AF, and ignores `app-port-id`. The web console only stores the `ueId` and an MSISDN in that document (F34). `IdentityData` of `openapi` v1.2.4 has no `afIdGpsis` and no `mtcProviderGpsis`; v1.3.0 has them.
+- **Specification.**
+  - TS 29.505 cl. 5.2.23 and table 5.4.2.7-1: `gpsiList`, *"Gpsi list corresponding to the provided supi ueId. Zero or one MSISDN and/or zero or more external Identifiers may be included."*; `allowedAfIds`, *"A list of Application Function Identifiers authorized to retrieve this Identities lists"*; `applicationPortIds`, `afIdGpsis` and `mtcProviderGpsis`, the GPSIs per application port, per AF and per MTC provider.
+  - TS 29.503 table 6.1.6.2.18-1, NOTE: with `af-id`, *"the UDM authorizes the identity translation request based on the list of allowed AFs received from the UDR"*.
+- **How.** The UDR returns all the identity data of the UE, the GPSIs and the SUPIs, `allowedAfIds` and the maps of GPSIs, and finds the SUPI by any stored GPSI.
+- **Here.** Fixed by `udr/0003`: the whole `gpsiList`, `allowedAfIds` and `afIdGpsis`, in the document the web console uses; `openapi/0010` adds the two maps to v1.2.4. `free5gc/scripts/provision-gpsi.sh` stores the data. `app-port-id` and `mtcProviderGpsis` are left out: AKMA does not use them.
+
+## F34 — The web console only stores an MSISDN, and an empty one when the field is blank
+
+- **free5GC today.** The web console only takes a GPSI of type MSISDN (*"gpsi format incorrect (now only support MSISDN format)"*, `backend/WebUI/api_webui.go`). With the field blank, the frontend sends ``gpsis: [`msisdn-${subscription.gpsi ?? ""}`]`` (`frontend/src/lib/dtos/subscription.ts`), and the backend stores `msisdn-`, with no digits, in the access and mobility data (`gpsis`) and in `subscriptionData.identityData`; only the check for a repeated GPSI (`validate`) takes it as empty.
+- **Specification.** TS 29.571 table 5.3.2-1, `Gpsi`: *"String representing a Gpsi shall contain either an External Id or an MSISDN"*, with the MSISDN *"formatted according to clause 3.3 of TS 23.003"* and the external identifier of cl. 19.7.2. TS 29.505 table 5.4.2.7-1: *"Zero or one MSISDN and/or zero or more external Identifiers may be included."*
+- **How.** With the field blank, no GPSI. The web console also edits the external identifiers, `allowedAfIds` and the GPSIs per AF, and keeps them when the rest of the subscriber is edited.
+- **Here.** Open in free5GC. The UDM only returns a valid GPSI (F10), and `free5gc/scripts/provision-gpsi.sh` stores the external identifiers and the lists in the `identityData` document. The web console keeps them when it edits the subscriber, and deletes them with it.
+
 ---
 
 ## Integration changes without a specification clause
@@ -418,6 +489,6 @@ Changes AKMA needs in free5GC that no specification calls for:
 
 | Where | What | Patch |
 |---|---|---|
-| `run.sh`, `force_kill.sh` | start and stop the AAnF, the CCF and the CRL service with the other NFs (`./run.sh -crl -aanf -ccf`) | `free5gc/patches/run/` |
+| `run.sh`, `force_kill.sh` | start and stop the AAnF, the CCF and the revocation service with the other NFs (`./run.sh -crl -aanf -ccf`) | `free5gc/patches/run/` |
 | `config/` | `akma` in `ausfcfg.yaml`; `3gpp-akma`, the host address, `akma.authorizedAfs` and `capif` in `nefcfg.yaml`; every NF over `https` by name, with its certificate, a fixed `nfInstanceId` and the signing certificate of the NRF | `free5gc/patches/config/` |
 | `test/` | AKMA tests in the Go test bench (`TestAkma5GAKA`, `TestAkmaEAPAKAPrime`, `TestAkmaWithoutSubscription`), and the configuration of the patched NFs | `free5gc/patches/test/` |

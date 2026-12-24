@@ -8,6 +8,13 @@ of this repository: the expected answers come from TS 29.500 cl. 5.2.7 and
 TS 29.535 cl. 4.2.2 and 5.1.7.3.
 
 Usage: aanf_api.py <AAnF host:port> <registered A-KID> <directory of the certificates>
+       aanf_api.py --gpsi <AAnF host:port> <directory of the certificates> <A-KID> <its SUPI>
+                   <its GPSI for AF_ID_GPSI> <A-KID of a UE with an MSISDN only> <that MSISDN>
+                   <A-KID of a UE without identity data>
+The second form checks M16 to M21: the GPSI of the UE to an AF inside the
+operator network, for AF_ID_GPSI, of the GPSI policy of the AAnF (TS 33.535
+cl. 6.2.1 steps 3, 4 and 8; TS 29.535 cl. 4.2.2.3.2 and table 5.1.8-1). The
+UEs have the identity data of free5gc/scripts/provision-gpsi.sh in the UDR.
 Prints one PASS or FAIL line per test; exits 1 when any fails.
 """
 import http.client
@@ -20,6 +27,9 @@ import sys
 
 API = "/naanf-akma/v1"
 AF_ID = "af1.akma.example.FF00000001"
+# The AF_ID of the GPSI policy of the AAnF (ueId: gpsi in aanfcfg.yaml), for the
+# NF instance of the certificate af1.
+AF_ID_GPSI = "af7.akma.example.FF00000001"
 
 failures = 0
 tls = None
@@ -108,8 +118,70 @@ def raw_post(hostport, body, declared_length):
     return status, rest.partition(b"\r\n\r\n")[2]
 
 
+def report(tid, desc, ok, got):
+    global failures
+    failures += 0 if ok else 1
+    print(f"{'PASS' if ok else 'FAIL'} {tid} {desc}: {got}")
+
+
+def key_request(hostport, body):
+    """A retrieve-applicationkey: the status, the body and the AkmaAfKeyData of a 200."""
+    s, d = request(hostport, "POST", API + "/retrieve-applicationkey", json.dumps(body).encode())
+    try:
+        rsp = json.loads(d) if s == 200 else {}
+    except ValueError:
+        rsp = {}
+    return s, d, rsp
+
+
+def ids(s, rsp):
+    """The status and the identities of the UE in an AkmaAfKeyData."""
+    return (f"{s}, kaf {len(rsp.get('kaf', ''))} characters, supi {rsp.get('supi')!r}, gpsi {rsp.get('gpsi')!r}, "
+            f"suppFeat {rsp.get('suppFeat')!r}")
+
+
+def gpsi_checks(aanf, akid, supi, gpsi, akid_msisdn, msisdn, akid_none):
+    """M16 to M21: the SUPI or the GPSI to an AF inside the operator network."""
+    def key_ok(s, rsp):
+        return s == 200 and len(rsp.get("kaf", "")) == 64 and "expiry" in rsp
+
+    s, _, rsp = key_request(aanf, {"afId": AF_ID_GPSI, "aKId": akid, "suppFeat": "1"})
+    report("M16", f"AF_ID {AF_ID_GPSI}, of the GPSI policy, with AKMA_GPSI_Support: the GPSI of the UE for that "
+           "AF_ID, from the UDM, without supi, and suppFeat 1 (TS 33.535 cl. 6.2.1 steps 3 and 8; "
+           "TS 29.535 cl. 4.2.2.3.2)",
+           key_ok(s, rsp) and rsp.get("gpsi") == gpsi and "supi" not in rsp and rsp.get("suppFeat") == "1",
+           ids(s, rsp))
+
+    s, d = retrieve(aanf, AF_ID_GPSI, akid)
+    check("M17", f"AF_ID {AF_ID_GPSI} without AKMA_GPSI_Support: refused, neither the SUPI nor the GPSI "
+          "(TS 29.500 cl. 6.6.2)", s, d, 403, "")
+
+    s, _, rsp = key_request(aanf, {"afId": AF_ID_GPSI, "aKId": akid_msisdn, "suppFeat": "1"})
+    report("M18", "a UE with an MSISDN only and no GPSI for the AF_ID: the first GPSI of its identity data "
+           "(TS 29.503 table 6.1.6.2.18-1 NOTE)",
+           key_ok(s, rsp) and rsp.get("gpsi") == msisdn and "supi" not in rsp, ids(s, rsp))
+
+    s, d = key_request(aanf, {"afId": AF_ID_GPSI, "aKId": akid_none, "suppFeat": "1"})[:2]
+    check("M19", "a UE without identity data in the UDR: refused, without the SUPI in place of the GPSI",
+          s, d, 403, "")
+
+    s, _, rsp = key_request(aanf, {"afId": AF_ID_GPSI, "aKId": akid, "anonInd": True, "suppFeat": "1"})
+    report("M20", "the same AF_ID with anonInd: K_AF without supi and without gpsi (TS 33.535 cl. 6.2.2)",
+           key_ok(s, rsp) and "supi" not in rsp and "gpsi" not in rsp, ids(s, rsp))
+
+    s, _, rsp = key_request(aanf, {"afId": AF_ID, "aKId": akid, "suppFeat": "3"})
+    report("M21", f"AF_ID {AF_ID}, of the SUPI policy, with suppFeat 3 (features 1 and 2): the SUPI, without "
+           "gpsi, and suppFeat 1, the features both support (TS 29.500 cl. 6.6.2)",
+           key_ok(s, rsp) and rsp.get("supi") == supi and "gpsi" not in rsp and rsp.get("suppFeat") == "1",
+           ids(s, rsp))
+
+
 def main():
     global tls
+    if len(sys.argv) == 10 and sys.argv[1] == "--gpsi":
+        tls = client_tls(sys.argv[3])
+        gpsi_checks(sys.argv[2], *sys.argv[4:])
+        sys.exit(1 if failures else 0)
     if len(sys.argv) != 4:
         sys.exit(__doc__)
     aanf, akid = sys.argv[1], sys.argv[2]

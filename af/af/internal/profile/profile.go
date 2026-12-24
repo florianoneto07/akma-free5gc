@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -19,6 +21,7 @@ import (
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/logger"
 	"github.com/florianoneto07/akma-free5gc/af/af/internal/server"
 	"github.com/florianoneto07/akma-free5gc/af/akmatls"
+	"github.com/free5gc/openapi/sbitls"
 )
 
 // Running is a profile being served.
@@ -57,12 +60,12 @@ func Start(p config.Profile, s *config.Settings, ua *server.Server) (*Running, e
 	case akmatls.ProfileDigestHTTP:
 		r.srv.Handler = ua
 	case akmatls.ProfileDigestTLS:
-		cfg, err := k2Config(p, s.FQDN)
+		stapler, err := k2Stapler(p, s.FQDN)
 		if err != nil {
 			l.Close()
 			return nil, err
 		}
-		r.l = tls.NewListener(l, cfg)
+		r.l, r.release = tls.NewListener(l, akmatls.ServerConfig(stapler)), stapler.Close
 		r.srv.Handler = ua.DigestTLS()
 	case akmatls.ProfilePSKTLS13, akmatls.ProfilePSKTLS12:
 		pl, connCtx, release, err := pskListener(p, s, ua, l)
@@ -92,9 +95,12 @@ func (r *Running) Shutdown(ctx context.Context) {
 	r.release()
 }
 
-// k2Config loads the certificate of the AF and checks that it names the
-// FQDN of the AF, which the UE checks (TS 33.222 cl. 5.3.1.3).
-func k2Config(p config.Profile, fqdn string) (*tls.Config, error) {
+// k2Stapler loads the certificate of the AF, checks that it names the FQDN of
+// the AF, which the UE checks (TS 33.222 cl. 5.3.1.3), and fetches its OCSP
+// response (TS 33.310 cl. 6.1b). Without the CA of the certificate, or without
+// a responder in the certificate, it goes without a response: the UE then
+// checks the CRL.
+func k2Stapler(p config.Profile, fqdn string) (*sbitls.Stapler, error) {
 	cert, err := tls.LoadX509KeyPair(p.Certificate, p.Key)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", p.Type, err)
@@ -106,5 +112,38 @@ func k2Config(p config.Profile, fqdn string) (*tls.Config, error) {
 	if err := leaf.VerifyHostname(fqdn); err != nil {
 		return nil, fmt.Errorf("%s: certificate %s: %w", p.Type, p.Certificate, err)
 	}
-	return akmatls.ServerConfig(cert), nil
+	if p.CA == "" {
+		logger.UaLog.Warnf("%s on %s: no ca, the issuer of %s: serving without OCSP response", p.Type, p.Listen,
+			p.Certificate)
+		return sbitls.NewStapler(cert, nil, nil), nil
+	}
+	issuer, err := readCertificate(p.CA)
+	if err != nil {
+		return nil, fmt.Errorf("%s: ca: %w", p.Type, err)
+	}
+	if err := leaf.CheckSignatureFrom(issuer); err != nil {
+		return nil, fmt.Errorf("%s: ca: %s did not issue %s: %w", p.Type, p.CA, p.Certificate, err)
+	}
+	if len(leaf.OCSPServer) == 0 {
+		logger.UaLog.Warnf("%s on %s: no OCSP responder in %s: serving without OCSP response", p.Type, p.Listen,
+			p.Certificate)
+	}
+	return sbitls.NewStapler(cert, issuer, logger.UaLog), nil
+}
+
+// readCertificate reads the first certificate of a PEM file.
+func readCertificate(path string) (*x509.Certificate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("%s: no PEM certificate", path)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cert, nil
 }

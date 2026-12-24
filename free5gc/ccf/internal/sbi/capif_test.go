@@ -32,7 +32,10 @@ import (
 	"github.com/florianoneto07/akma-free5gc/free5gc/ccf/internal/logger"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/capif/APIInvokerManagement"
+	"github.com/free5gc/openapi/capif/Auditing"
 	"github.com/free5gc/openapi/capif/DiscoverService"
+	"github.com/free5gc/openapi/capif/Events"
+	"github.com/free5gc/openapi/capif/LoggingAPIInvocation"
 	"github.com/free5gc/openapi/capif/PublishService"
 	"github.com/free5gc/openapi/capif/Security"
 	"github.com/free5gc/openapi/models"
@@ -59,6 +62,12 @@ func problem(t *testing.T, apiErr openapi.GenericOpenAPIError) models.ProblemDet
 	case PublishService.OperationError:
 		return m.ProblemDetails
 	case Security.OperationError:
+		return m.ProblemDetails
+	case Events.OperationError:
+		return m.ProblemDetails
+	case LoggingAPIInvocation.OperationError:
+		return m.ProblemDetails
+	case Auditing.OperationError:
 		return m.ProblemDetails
 	}
 	t.Fatalf("no ProblemDetails in %T", apiErr.ErrorModel)
@@ -229,8 +238,9 @@ var (
 // checkInvokerCertificate checks the TLS entity certificate profile of
 // TS 33.310 cl. 6.1.3a and 6.1.1: subject O=<CA organization>, CN=<API
 // invoker ID> in UTF8String; key usage digitalSignature, critical; extended
-// key usage id-kp-clientAuth, not critical; no other critical extension, so
-// no basic constraints; signed with SHA-384 by the P-384 CA.
+// key usage id-kp-clientAuth and id-kp-serverAuth, not critical; no other
+// critical extension, so no basic constraints; signed with SHA-384 by the
+// P-384 CA.
 func checkInvokerCertificate(t *testing.T, cert *x509.Certificate) {
 	t.Helper()
 	if o := cert.Subject.Organization; len(o) != 1 || o[0] != "AKMA test" {
@@ -269,11 +279,14 @@ func checkInvokerCertificate(t *testing.T, cert *x509.Certificate) {
 		}
 	}
 	if !seen[oidKeyUsage.String()] || !seen[oidExtKeyUsage.String()] ||
+		!slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}) ||
 		cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 || cert.SignatureAlgorithm != x509.ECDSAWithSHA384 {
 		t.Fatalf("certificate: key usage %v, extensions %v, signature %v", cert.KeyUsage, seen, cert.SignatureAlgorithm)
 	}
-	// The CRL of the CA of the CCF, and no OCSP responder (TS 33.310 cl. 6.1.3a).
-	if !slices.Equal(cert.CRLDistributionPoints, []string{testCrlUri}) || len(cert.OCSPServer) != 0 {
+	// The CRL of the CA of the CCF (TS 33.310 cl. 6.1.3a) and its OCSP
+	// responder (table 6.1.3c.3-1).
+	if !slices.Equal(cert.CRLDistributionPoints, []string{testCrlLdapUri, testCrlUri}) ||
+		!slices.Equal(cert.OCSPServer, []string{testOcspUri}) {
 		t.Fatalf("certificate with other revocation data: %v %v", cert.CRLDistributionPoints, cert.OCSPServer)
 	}
 }
@@ -369,14 +382,16 @@ func TestCapifFlow(t *testing.T) {
 		tok.AccessTokenRsp.Scope != "3gpp#nef-aef:3gpp-akma" {
 		t.Fatalf("token: %+v", tok.AccessTokenRsp)
 	}
-	// ES256 with the "kid" of the token key (TS 33.210 cl. 6.3.3.1).
+	// ES256 with the "kid" of the token key (TS 33.210 cl. 6.3.3.1) and the
+	// "x5t#S256" of its certificate (TS 33.210 cl. 6.3.3.4).
 	var claims models.CapifAccessTokenClaims
 	parsed, err := jwt.ParseWithClaims(tok.AccessTokenRsp.AccessToken, &claims, jws.Keyfunc(tc.ctx.TokenPublicKey()),
 		jwt.WithValidMethods([]string{jws.Alg}), jwt.WithExpirationRequired())
 	if err != nil {
 		t.Fatalf("token signature: %v", err)
 	}
-	if kid, _ := jws.Thumbprint(tc.ctx.TokenPublicKey()); parsed.Header["kid"] != kid || len(parsed.Header) != 3 {
+	if kid, _ := jws.Thumbprint(tc.ctx.TokenPublicKey()); parsed.Header["kid"] != kid || len(parsed.Header) != 4 ||
+		parsed.Header["x5t#S256"] != tc.ctx.TokenX5t() || tc.ctx.TokenX5t() == "" {
 		t.Fatalf("token header: %v", parsed.Header)
 	}
 	if claims.Iss != id || claims.ClientId != id || claims.Scope != "3gpp#nef-aef:3gpp-akma" ||
@@ -500,6 +515,8 @@ func TestCapifOnboardingRefused(t *testing.T) {
 	noFeatures.SupportedFeatures = ""
 	noDestination := enrolment(pub)
 	noDestination.NotificationDestination = "not a uri"
+	httpDestination := enrolment(pub)
+	httpDestination.NotificationDestination = "http://192.168.16.129/capif/notify"
 	for _, c := range []struct {
 		name  string
 		d     *models.CapifApiInvokerEnrolmentDetails
@@ -508,6 +525,7 @@ func TestCapifOnboardingRefused(t *testing.T) {
 		{"apiInvokerId present", withId, "OPTIONAL_IE_INCORRECT"},
 		{"no supportedFeatures", noFeatures, "MANDATORY_IE_MISSING"},
 		{"bad notificationDestination", noDestination, "MANDATORY_IE_INCORRECT"},
+		{"http notificationDestination", httpDestination, "MANDATORY_IE_INCORRECT"},
 		{"RSA 1024", enrolment(publicKeyPEM(t, &rsa1024.PublicKey)), "MANDATORY_IE_INCORRECT"},
 		{"not PEM", enrolment("abc"), "MANDATORY_IE_INCORRECT"},
 	} {
@@ -730,7 +748,7 @@ func TestCapifRoutes(t *testing.T) {
 		{"GET", tc.external.URL + "/api-invoker-management/v1/unknown", 404, "RESOURCE_URI_STRUCTURE_NOT_FOUND", ""},
 		// The APIs of the API provider are not served on CAPIF-1e.
 		{"GET", tc.external.URL + "/published-apis/v1/nef-apf/service-apis", 404, "", ""},
-		{"POST", tc.internal.URL + "/capif-security/v1/trustedInvokers/x", 405, "", "GET"},
+		{"POST", tc.internal.URL + "/capif-security/v1/trustedInvokers/x", 405, "", "DELETE, GET"},
 	} {
 		req, _ := http.NewRequest(x.method, x.url, nil)
 		client := c
@@ -771,9 +789,9 @@ func TestCapifTLS(t *testing.T) {
 	if rsp.TLS.Version != tls.VersionTLS13 || rsp.Proto != "HTTP/2.0" {
 		t.Fatalf("HTTP/2: %x %s", rsp.TLS.Version, rsp.Proto)
 	}
-	// No OCSP stapling: the lab has no OCSP responder.
-	if rsp.TLS.OCSPResponse != nil {
-		t.Fatal("OCSP response stapled")
+	// The OCSP response of the certificate goes with it (TestCapif1eStaples).
+	if len(rsp.TLS.OCSPResponse) == 0 {
+		t.Fatal("no OCSP response stapled")
 	}
 	// A TLS 1.2 client without ECDHE and AEAD suites is refused.
 	weak := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: tc.caPool,

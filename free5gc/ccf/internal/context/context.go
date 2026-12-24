@@ -6,12 +6,16 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +36,7 @@ type CCFContext struct {
 	caPEM               string
 	caKey               crypto.Signer
 	tokenKey            *ecdsa.PrivateKey
+	tokenX5t            string
 	credentialKey       *ecdsa.PrivateKey
 	tokenLifetime       time.Duration
 	invokerCertLifetime time.Duration
@@ -39,6 +44,18 @@ type CCFContext struct {
 	mu       sync.RWMutex
 	invokers map[string]*Invoker
 	apis     map[string]*PublishedAPI
+
+	// The subscriptions to CAPIF events (TS 29.222 cl. 5.4), apart from mu:
+	// the events take a snapshot of the invokers and the APIs first.
+	evMu     sync.Mutex
+	subs     map[string]*subscription
+	notifier *Notifier
+	// notices holds the queue of the revocation notifications of each API
+	// invoker (TS 29.222 cl. 8.5.3.2), under evMu.
+	notices map[string]*queue
+
+	// The API invocation logs (TS 23.222 cl. 8.19).
+	logs invocationLogs
 
 	// The CRL of the CA of the CCF (TS 33.310 cl. 6.1a).
 	crlEntries []x509.RevocationListEntry
@@ -65,6 +82,8 @@ type Invoker struct {
 	// Security is the security context of Obtain_Security_Method, nil
 	// before it.
 	Security *SecurityContext
+	// Revoked are the service APIs whose authorization the CCF revoked.
+	Revoked []RevokedApi
 }
 
 // SecurityContext is the "Individual trusted API invoker" resource.
@@ -126,10 +145,15 @@ func New(cfg *factory.Config) (*CCFContext, error) {
 		cfg:      cfg,
 		invokers: map[string]*Invoker{},
 		apis:     map[string]*PublishedAPI{},
+		subs:     map[string]*subscription{},
+		notices:  map[string]*queue{},
 		Now:      time.Now,
 	}
 	conf := cfg.Configuration
 	var err error
+	if c.notifier, err = newNotifier(conf.Notifications); err != nil {
+		return nil, err
+	}
 	if c.caCert, c.caPEM, err = loadCertificate(conf.Ca.Certificate); err != nil {
 		return nil, fmt.Errorf("ca.certificate: %w", err)
 	}
@@ -147,6 +171,16 @@ func New(cfg *factory.Config) (*CCFContext, error) {
 	if c.tokenKey, err = loadES256Key(conf.Token.Key); err != nil {
 		return nil, fmt.Errorf("token.key: %w", err)
 	}
+	if conf.Token.Certificate != "" {
+		cert, _, err := loadCertificate(conf.Token.Certificate)
+		if err != nil {
+			return nil, fmt.Errorf("token.certificate: %w", err)
+		}
+		if err := checkTokenCertificate(cert, c.caCert, &c.tokenKey.PublicKey); err != nil {
+			return nil, fmt.Errorf("token.certificate: %w", err)
+		}
+		c.tokenX5t = jws.X5tS256(cert)
+	}
 	if c.credentialKey, err = loadES256Key(conf.CredentialKey); err != nil {
 		return nil, fmt.Errorf("credentialKey: %w", err)
 	}
@@ -154,6 +188,12 @@ func New(cfg *factory.Config) (*CCFContext, error) {
 		return nil, err
 	}
 	if c.invokerCertLifetime, err = conf.Ca.GetInvokerCertLifetime(); err != nil {
+		return nil, err
+	}
+	if c.logs.retention, err = conf.Logs.GetRetention(); err != nil {
+		return nil, err
+	}
+	if c.logs.maxEntries, err = conf.Logs.GetMaxEntries(); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -167,6 +207,12 @@ func (c *CCFContext) Config() *factory.Config {
 // CaPEM returns the certificate of the CA of the CCF, in PEM.
 func (c *CCFContext) CaPEM() string {
 	return c.caPEM
+}
+
+// CaCertificate returns the certificate of the CA of the CCF, the issuer of
+// the certificate of CAPIF-1e and of the ones of the API invokers.
+func (c *CCFContext) CaCertificate() *x509.Certificate {
+	return c.caCert
 }
 
 // CaPool returns a pool with the CA of the CCF, which issues the client
@@ -185,6 +231,12 @@ func (c *CCFContext) CredentialKey() *ecdsa.PrivateKey {
 // TokenPublicKey returns the public key that checks the access tokens.
 func (c *CCFContext) TokenPublicKey() *ecdsa.PublicKey {
 	return &c.tokenKey.PublicKey
+}
+
+// TokenX5t returns the "x5t#S256" of the access tokens, or "" without
+// token.certificate.
+func (c *CCFContext) TokenX5t() string {
+	return c.tokenX5t
 }
 
 // utf8Attribute is an AttributeTypeAndValue (RFC 5280 cl. 4.1.2.4) with a
@@ -215,6 +267,45 @@ func subjectName(org []string, cn string) ([]byte, error) {
 	return asn1.Marshal(name)
 }
 
+var oidCRLDistributionPoints = asn1.ObjectIdentifier{2, 5, 29, 31}
+
+// distributionPointName and distributionPoint are a DistributionPoint with
+// a fullName (RFC 5280 cl. 4.2.1.13).
+type distributionPointName struct {
+	FullName []asn1.RawValue `asn1:"optional,tag:0"`
+}
+
+type distributionPoint struct {
+	DistributionPoint distributionPointName `asn1:"optional,tag:0"`
+}
+
+// crlDistributionPoint returns the extension of one CRL distribution point
+// with the URIs as its names, in their order (RFC 5280 cl. 4.2.1.13: "If the
+// DistributionPointName contains multiple values, each name describes a
+// different mechanism to obtain the same CRL"). The CRLDistributionPoints of
+// crypto/x509 makes one point of each URI.
+func crlDistributionPoint(uris []string) (pkix.Extension, error) {
+	names := make([]asn1.RawValue, len(uris))
+	for i, uri := range uris {
+		names[i] = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 6, Bytes: []byte(uri)}
+	}
+	value, err := asn1.Marshal([]distributionPoint{{DistributionPoint: distributionPointName{FullName: names}}})
+	return pkix.Extension{Id: oidCRLDistributionPoints, Value: value}, err
+}
+
+// crlUris returns the names of the CRL distribution point of the certificates
+// of the API invokers, in their order: the directory by LDAPv3 and then HTTP
+// (TS 33.310 cl. 6.1a).
+func (c *CCFContext) crlUris() []string {
+	var uris []string
+	for _, uri := range []string{c.cfg.Configuration.Ca.CrlLdapUri, c.cfg.Configuration.Ca.CrlUri} {
+		if uri != "" {
+			uris = append(uris, uri)
+		}
+	}
+	return uris
+}
+
 // randomSecret returns 32 random octets in base64url without padding.
 func randomSecret() (string, error) {
 	b := make([]byte, 32)
@@ -225,16 +316,24 @@ func randomSecret() (string, error) {
 }
 
 // Onboard creates the profile of a new API invoker of the invoker profile
-// profile: the API invoker ID, the client certificate of pub (TS 33.122
-// cl. 6.1 step 4; CN = API invoker ID, TS 29.222 table 8.4.4.2.5-1) and the
-// onboarding secret. The certificate follows the TLS entity certificate
-// profile of TS 33.310 cl. 6.1.3a, which TS 33.122 cl. 6.3.1.1 requires on
-// CAPIF-1e: key usage digitalSignature, critical; extended key usage
-// id-kp-clientAuth, not critical; the CRL distribution point of the CA of the
-// CCF; no other critical extension (cl. 6.1.1).
+// profile: the API invoker ID, the certificate of pub (TS 33.122 cl. 6.1
+// step 4; CN = API invoker ID, TS 29.222 table 8.4.4.2.5-1) and the onboarding
+// secret. The certificate follows the TLS entity certificate profile of
+// TS 33.310 cl. 6.1.3a, which TS 33.122 cl. 6.3.1.1 requires on CAPIF-1e: key
+// usage digitalSignature, critical; extended key usage id-kp-clientAuth, for
+// CAPIF-1e and CAPIF-2e, and id-kp-serverAuth, for the notifications of the
+// CCF, not critical; the host of notificationDestination in subjectAltName,
+// for the CCF to check the API invoker as an HTTPS server; one CRL
+// distribution point of the CA of the CCF, with its names by LDAPv3 and by
+// HTTP, and its OCSP responder in the authority information access (table
+// 6.1.3c.3-1); no other critical extension (cl. 6.1.1).
 func (c *CCFContext) Onboard(profile, publicKeyPEM string, pub crypto.PublicKey,
 	notificationDestination, information string,
 ) (Invoker, error) {
+	dest, err := url.Parse(notificationDestination)
+	if err != nil || dest.Hostname() == "" {
+		return Invoker{}, fmt.Errorf("notificationDestination without a host")
+	}
 	id := uuid.New().String()
 	now := c.Now()
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
@@ -251,10 +350,22 @@ func (c *CCFContext) Onboard(profile, publicKeyPEM string, pub crypto.PublicKey,
 		NotBefore:    now.Add(-time.Minute),
 		NotAfter:     now.Add(c.invokerCertLifetime),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 	}
-	if uri := c.cfg.Configuration.Ca.CrlUri; uri != "" {
-		tmpl.CRLDistributionPoints = []string{uri}
+	if ip := net.ParseIP(dest.Hostname()); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{dest.Hostname()}
+	}
+	if uris := c.crlUris(); len(uris) > 0 {
+		point, err := crlDistributionPoint(uris)
+		if err != nil {
+			return Invoker{}, err
+		}
+		tmpl.ExtraExtensions = []pkix.Extension{point}
+	}
+	if uri := c.cfg.Configuration.Ca.OcspUri; uri != "" {
+		tmpl.OCSPServer = []string{uri}
 	}
 	if _, ok := pub.(*rsa.PublicKey); ok {
 		tmpl.KeyUsage |= x509.KeyUsageKeyEncipherment
@@ -285,6 +396,7 @@ func (c *CCFContext) Onboard(profile, publicKeyPEM string, pub crypto.PublicKey,
 
 func copyInvoker(inv *Invoker) Invoker {
 	out := *inv
+	out.Revoked = slices.Clone(inv.Revoked)
 	if inv.Security != nil {
 		sc := *inv.Security
 		sc.Items = slices.Clone(inv.Security.Items)
@@ -307,17 +419,17 @@ func (c *CCFContext) Invoker(id string) (Invoker, bool) {
 
 // Offboard deletes the profile of an API invoker with its certificate, its
 // security context and its onboarding secret (TS 33.122 cl. 6.8 step 3), and
-// revokes the certificate.
-func (c *CCFContext) Offboard(id string) bool {
+// revokes the certificate. It returns the deleted profile, for the event.
+func (c *CCFContext) Offboard(id string) (Invoker, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	inv, ok := c.invokers[id]
 	if !ok {
-		return false
+		return Invoker{}, false
 	}
 	delete(c.invokers, id)
 	c.revoke(inv.Serial)
-	return true
+	return copyInvoker(inv), true
 }
 
 // SetSecurityContext stores the security context of an API invoker,
@@ -338,9 +450,9 @@ func (c *CCFContext) SetSecurityContext(id string, sc SecurityContext) bool {
 // Publish stores a service API published by apfId and assigns its API
 // identifier. A service API with the same name published before by the same
 // APF for one of the same AEFs is replaced. It returns the stored
-// description and the API identifiers it replaced.
+// description and the service APIs it replaced, ordered by API identifier.
 func (c *CCFContext) Publish(apfId string, d models.CapifServiceApiDescription) (
-	models.CapifServiceApiDescription, []string,
+	models.CapifServiceApiDescription, []PublishedAPI,
 ) {
 	aefs := map[string]bool{}
 	for _, p := range d.AefProfiles {
@@ -350,20 +462,22 @@ func (c *CCFContext) Publish(apfId string, d models.CapifServiceApiDescription) 
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var replaced []string
+	var replaced []PublishedAPI
 	for id, api := range c.apis {
 		if api.ApfId != apfId || api.Description.ApiName != d.ApiName {
 			continue
 		}
 		for _, p := range api.Description.AefProfiles {
 			if aefs[p.AefId] {
-				replaced = append(replaced, id)
+				replaced = append(replaced, *api)
 				delete(c.apis, id)
 				break
 			}
 		}
 	}
-	slices.Sort(replaced)
+	slices.SortFunc(replaced, func(a, b PublishedAPI) int {
+		return strings.Compare(a.Description.ApiId, b.Description.ApiId)
+	})
 	c.apis[d.ApiId] = &PublishedAPI{ApfId: apfId, Description: d}
 	return d, replaced
 }
@@ -379,16 +493,17 @@ func (c *CCFContext) PublishedAPI(apfId, apiId string) (models.CapifServiceApiDe
 	return api.Description, true
 }
 
-// Unpublish deletes a service API published by apfId.
-func (c *CCFContext) Unpublish(apfId, apiId string) bool {
+// Unpublish deletes a service API published by apfId and returns it, for the
+// event.
+func (c *CCFContext) Unpublish(apfId, apiId string) (PublishedAPI, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	api, ok := c.apis[apiId]
 	if !ok || api.ApfId != apfId {
-		return false
+		return PublishedAPI{}, false
 	}
 	delete(c.apis, apiId)
-	return true
+	return *api, true
 }
 
 // PublishedAPIs returns the service APIs published by apfId, or by every APF
@@ -426,7 +541,7 @@ func (c *CCFContext) IssueToken(id, scope string) (string, int32, error) {
 		Scope:    scope,
 		Exp:      c.Now().Add(c.tokenLifetime).Unix(),
 	}
-	token, err := jws.Sign(claims, c.tokenKey)
+	token, err := jws.SignWithX5t(claims, c.tokenKey, c.tokenX5t)
 	if err != nil {
 		return "", 0, err
 	}

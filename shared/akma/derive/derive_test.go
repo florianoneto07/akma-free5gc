@@ -60,3 +60,36 @@ func TestAKID(t *testing.T) {
 		t.Error("two-digit MCC accepted")
 	}
 }
+
+// TestAKIDNAIRealm checks that the realm of the A-KID of a SUPI in NAI format
+// is the realm of the NAI (TS 23.003 cl. 2.2B), without a home network.
+func TestAKIDNAIRealm(t *testing.T) {
+	p, err := supi.FromSBI("gci-00-00-5E-00-53-00@5gc.mnc012.mcc345.3gppnetwork.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := AKID(kAusf, p, "0", akid.HomeNetwork{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Realm != "5gc.mnc012.mcc345.3gppnetwork.org" {
+		t.Fatalf("realm = %q", a.Realm)
+	}
+	b, _ := supi.FromSBI("nai-akma-user-0001@operator.com")
+	a, err = AKID(kAusf, b, "0", akid.HomeNetwork{MCC: "208", MNC: "93"})
+	if err != nil || a.Realm != "operator.com" {
+		t.Fatalf("AKID = %+v, %v: the home network must not replace the realm of the NAI", a, err)
+	}
+}
+
+// TestSUPITypeNotInKDF checks that the SUPI type does not enter the KDF:
+// the same NAI as GCI and as NSI gives the same K_AKMA (TS 33.501 A.7.0).
+func TestSUPITypeNotInKDF(t *testing.T) {
+	g, _ := supi.FromSBI("gci-00-00-5E-00-53-00@operator.com")
+	n, _ := supi.FromSBI("nai-00-00-5E-00-53-00@operator.com")
+	kg, err1 := KAkma(kAusf, g)
+	kn, err2 := KAkma(kAusf, n)
+	if err1 != nil || err2 != nil || kg != kn {
+		t.Fatalf("K_AKMA differs between the types: %v %v", err1, err2)
+	}
+}

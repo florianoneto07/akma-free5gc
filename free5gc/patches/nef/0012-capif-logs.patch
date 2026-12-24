@@ -1,0 +1,848 @@
+diff --git a/internal/context/capif.go b/internal/context/capif.go
+index 96b417e..4bc69b3 100644
+--- a/internal/context/capif.go
++++ b/internal/context/capif.go
+@@ -91,6 +91,9 @@ type Capif struct {
+ 
+ 	// Conns are the TLS connections of the API invokers on CAPIF-2e.
+ 	Conns *CapifConns
++	// Logs are the API invocation logs on their way to the CAPIF core
++	// function (3GPP TS 29.222 clause 5.8); nil when the NEF does not log.
++	Logs *CapifInvocationLogs
+ 
+ 	// Now returns the current time; tests replace it.
+ 	Now func() time.Time
+@@ -138,8 +141,12 @@ func NewCapif(cfg *factory.Capif) (*Capif, error) {
+ }
+ 
+ // applyConfig takes how long the access tokens of an API invoker offboarded
+-// or revoked are refused, and the usage limit, from the configuration.
++// or revoked are refused, the usage limit and the logs of the invocations,
++// from the configuration.
+ func (c *Capif) applyConfig(cfg *factory.Capif) error {
++	if cfg.LogsInvocations() {
++		c.Logs = NewCapifInvocationLogs(CapifLogQueueSize)
++	}
+ 	d, err := cfg.GetGoneInvokerRetention()
+ 	if err != nil {
+ 		return err
+diff --git a/internal/context/capif_logs.go b/internal/context/capif_logs.go
+new file mode 100644
+index 0000000..db41cff
+--- /dev/null
++++ b/internal/context/capif_logs.go
+@@ -0,0 +1,59 @@
++package context
++
++import (
++	"sync"
++
++	"github.com/free5gc/openapi/models"
++)
++
++// CapifLogQueueSize is how many API invocation logs may wait for the CAPIF
++// core function.
++const CapifLogQueueSize = 1000
++
++// CapifInvocationLogs holds the API invocation logs of the NEF on their way to
++// the CAPIF core function, which the AEF may send after the invocations
++// (3GPP TS 23.222 clause 8.19.3 NOTE 1), and counts those lost.
++type CapifInvocationLogs struct {
++	queue chan models.CapifInvocationLog
++
++	mu    sync.Mutex
++	lost  int
++	cause string
++}
++
++// NewCapifInvocationLogs makes a queue of size logs.
++func NewCapifInvocationLogs(size int) *CapifInvocationLogs {
++	return &CapifInvocationLogs{queue: make(chan models.CapifInvocationLog, size)}
++}
++
++// Add queues an InvocationLog; with the queue full, the log is lost.
++func (l *CapifInvocationLogs) Add(log models.CapifInvocationLog) {
++	select {
++	case l.queue <- log:
++	default:
++		l.Lose("the queue is full")
++	}
++}
++
++// Queue gives the InvocationLogs in the order they came.
++func (l *CapifInvocationLogs) Queue() <-chan models.CapifInvocationLog {
++	return l.queue
++}
++
++// Lose counts an InvocationLog lost, and why.
++func (l *CapifInvocationLogs) Lose(cause string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.lost++
++	l.cause = cause
++}
++
++// TakeLost returns how many InvocationLogs were lost since the last call, and
++// the cause of the last one.
++func (l *CapifInvocationLogs) TakeLost() (int, string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	n, cause := l.lost, l.cause
++	l.lost, l.cause = 0, ""
++	return n, cause
++}
+diff --git a/internal/sbi/consumer/ccf_service.go b/internal/sbi/consumer/ccf_service.go
+index 400b3f2..6f7ad9d 100644
+--- a/internal/sbi/consumer/ccf_service.go
++++ b/internal/sbi/consumer/ccf_service.go
+@@ -11,6 +11,7 @@ import (
+ 	"sync"
+ 
+ 	"github.com/free5gc/openapi/capif/Events"
++	"github.com/free5gc/openapi/capif/LoggingAPIInvocation"
+ 	"github.com/free5gc/openapi/capif/PublishService"
+ 	"github.com/free5gc/openapi/capif/Security"
+ 	"github.com/free5gc/openapi/models"
+@@ -26,6 +27,7 @@ type ccfService struct {
+ 	publishClients  map[string]*PublishService.APIClient
+ 	securityClients map[string]*Security.APIClient
+ 	eventsClients   map[string]*Events.APIClient
++	loggingClients  map[string]*LoggingAPIInvocation.APIClient
+ }
+ 
+ func (s *ccfService) publishClient(uri string) *PublishService.APIClient {
+@@ -85,6 +87,25 @@ func (s *ccfService) eventsClient(uri string) *Events.APIClient {
+ 	return client
+ }
+ 
++func (s *ccfService) loggingClient(uri string) *LoggingAPIInvocation.APIClient {
++	s.mu.RLock()
++	client, ok := s.loggingClients[uri]
++	s.mu.RUnlock()
++	if ok {
++		return client
++	}
++	cfg := LoggingAPIInvocation.NewConfiguration()
++	cfg.SetBasePath(uri)
++	cfg.SetMetrics(sbi_metrics.SbiMetricHook)
++	cfg.SetHTTPClient(http.DefaultClient)
++	client = LoggingAPIInvocation.NewAPIClient(cfg)
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.loggingClients[uri] = client
++	return client
++}
++
+ // PublishServiceAPI publishes d for the API publishing function apfId at
+ // the CAPIF core function at uri (Publish_Service_API, 3GPP TS 29.222
+ // clause 5.3.2.2) and returns the API identifier it assigned.
+@@ -139,6 +160,14 @@ func (s *ccfService) RevokeAuthorization(ctx context.Context, uri string, n mode
+ 	return err
+ }
+ 
++// LogApiInvocation logs invocations of the service APIs of the API exposing
++// function aefId at the CAPIF core function at uri (Log_API_Invocation,
++// 3GPP TS 29.222 clause 5.8.2.2).
++func (s *ccfService) LogApiInvocation(ctx context.Context, uri, aefId string, log *models.CapifInvocationLog) error {
++	_, err := s.loggingClient(uri).LogsCollectionApi.CreateLogEntServAPIInv(ctx, aefId, log)
++	return err
++}
++
+ // SubscribeEvents subscribes subscriberId to CAPIF events at the CAPIF core
+ // function at uri (Subscribe_Event, 3GPP TS 29.222 clause 5.4.2.2) and
+ // returns the subscription identifier, the last segment of the Location of
+diff --git a/internal/sbi/consumer/consumer.go b/internal/sbi/consumer/consumer.go
+index 1efd9b2..255d13b 100644
+--- a/internal/sbi/consumer/consumer.go
++++ b/internal/sbi/consumer/consumer.go
+@@ -6,6 +6,7 @@ import (
+ 	"github.com/free5gc/openapi"
+ 	Naanf_AKMA "github.com/free5gc/openapi/aanf/AKMA"
+ 	"github.com/free5gc/openapi/capif/Events"
++	"github.com/free5gc/openapi/capif/LoggingAPIInvocation"
+ 	"github.com/free5gc/openapi/capif/PublishService"
+ 	"github.com/free5gc/openapi/capif/Security"
+ 	"github.com/free5gc/openapi/nrf/NFDiscovery"
+@@ -68,6 +69,7 @@ func NewConsumer(nef nef) (*Consumer, error) {
+ 		publishClients:  make(map[string]*PublishService.APIClient),
+ 		securityClients: make(map[string]*Security.APIClient),
+ 		eventsClients:   make(map[string]*Events.APIClient),
++		loggingClients:  make(map[string]*LoggingAPIInvocation.APIClient),
+ 	}
+ 	return c, nil
+ }
+diff --git a/internal/sbi/processor/akma.go b/internal/sbi/processor/akma.go
+index b5d1b45..01b9a12 100644
+--- a/internal/sbi/processor/akma.go
++++ b/internal/sbi/processor/akma.go
+@@ -26,6 +26,7 @@ const causeKAkmaNotPresent = "K_AKMA_NOT_PRESENT"
+ // (3GPP TS 29.522 clause 4.4.23.2; TS 33.535 clause 6.3). remote is the
+ // source address of the AF.
+ func (p *Processor) RetrieveAkmaApplicationKey(c *gin.Context, req *models.AkmaAfKeyRequest, remote netip.Addr) {
++	c.Set(akmaRequestKey, *req)
+ 	if pd := validateAkmaAfKeyRequest(req); pd != nil {
+ 		WriteAkmaProblem(c, pd)
+ 		return
+diff --git a/internal/sbi/processor/capif.go b/internal/sbi/processor/capif.go
+index 587a102..15c090f 100644
+--- a/internal/sbi/processor/capif.go
++++ b/internal/sbi/processor/capif.go
+@@ -40,6 +40,9 @@ const (
+ 	// capifInvokerKey keeps, in the gin context, the API invoker of an
+ 	// accepted access token of the CAPIF core function.
+ 	capifInvokerKey = "capifInvoker"
++	// akmaApiVersion is the version of the AKMA API (3GPP TS 29.522
++	// clause 5.14.1).
++	akmaApiVersion = "v1"
+ )
+ 
+ // capifRetryInterval is the wait between two attempts to publish the AKMA
+@@ -100,17 +103,24 @@ const (
+ // access token of the CAPIF core function is checked as 3GPP TS 29.522
+ // clause 7.2 asks; any other request goes to nrfCheck, the access tokens of
+ // the NRF of CAPIF not used (clause 6), when the configuration allows them.
++//
++// The requests whose access token passed its checks are logged at the CAPIF
++// core function after their answer (3GPP TS 23.222 clause 8.19.3 step 1).
+ func (p *Processor) AkmaAuthorization(c *gin.Context, nrfCheck func(*gin.Context)) {
+ 	if p.Context().Capif == nil {
+ 		nrfCheck(c)
+ 		return
+ 	}
++	start := time.Now()
+ 	raw := bearerToken(c.GetHeader("Authorization"))
+ 	switch p.capifAuthorize(c, raw) {
+ 	case capifAccepted:
++		c.Next()
++		p.capifLogInvocation(c, start)
+ 		return
+ 	case capifRefused:
+ 		c.Abort()
++		p.capifLogInvocation(c, start)
+ 		return
+ 	}
+ 	if p.Config().Capif().AllowNrfTokens {
+@@ -220,6 +230,7 @@ func (p *Processor) capifAuthorize(c *gin.Context, raw string) capifResult {
+ 		WriteAkmaProblem(c, serviceUnavailable("CAPIF core function not reachable"))
+ 		return capifRefused
+ 	}
++	c.Set(capifLoggedInvokerKey, claims.ClientId)
+ 	// The usage limit of the API invoker (3GPP TS 23.222 clause 8.23.1).
+ 	if ok, requests, period, retryAfter := capif.UseApi(claims.ClientId); !ok {
+ 		p.capifOverLimit(c, claims.ClientId, requests, period, retryAfter)
+@@ -541,7 +552,7 @@ func akmaServiceAPI(cfg *factory.Capif) models.CapifServiceApiDescription {
+ 		AefProfiles: []models.CapifAefProfile{{
+ 			AefId: cfg.AefId,
+ 			Versions: []models.CapifVersion{{
+-				ApiVersion: "v1",
++				ApiVersion: akmaApiVersion,
+ 				CustOperations: []models.CapifCustomOperation{{
+ 					CommType:   models.CapifCommunicationType_REQUEST_RESPONSE,
+ 					CustOpName: "retrieve",
+@@ -592,17 +603,23 @@ func (p *Processor) RunCapifPublication(ctx context.Context) {
+ 	}
+ }
+ 
+-// capifNotificationDestination is where the CAPIF core function notifies
+-// CAPIF events to the NEF: its SBI server, at the address of the published
+-// interface (3GPP TS 29.222 table 8.3.4.2.2-1).
+-func capifNotificationDestination(cfg *factory.Config) string {
++// capifApiRoot is the apiRoot of the SBI server of the NEF at the address of
++// the interface published at the CAPIF core function (3GPP TS 29.222
++// table 8.2.4.2.3-1).
++func capifApiRoot(cfg *factory.Config) string {
+ 	itf := cfg.Capif().Interface
+ 	host := itf.Fqdn
+ 	if host == "" {
+ 		host = itf.Ipv4Addr
+ 	}
+-	return cfg.SbiScheme() + "://" + net.JoinHostPort(host, strconv.Itoa(itf.Port)) +
+-		factory.CapifNotifyResUriPrefix + "/events"
++	return cfg.SbiScheme() + "://" + net.JoinHostPort(host, strconv.Itoa(itf.Port))
++}
++
++// capifNotificationDestination is where the CAPIF core function notifies
++// CAPIF events to the NEF: its SBI server, at the address of the published
++// interface (3GPP TS 29.222 table 8.3.4.2.2-1).
++func capifNotificationDestination(cfg *factory.Config) string {
++	return capifApiRoot(cfg) + factory.CapifNotifyResUriPrefix + "/events"
+ }
+ 
+ // enhancedEventReport reports whether supported features of CAPIF_Events_API
+diff --git a/internal/sbi/processor/capif_logs.go b/internal/sbi/processor/capif_logs.go
+new file mode 100644
+index 0000000..f1aad21
+--- /dev/null
++++ b/internal/sbi/processor/capif_logs.go
+@@ -0,0 +1,158 @@
++package processor
++
++import (
++	"context"
++	"net/netip"
++	"path"
++	"strconv"
++	"time"
++
++	"github.com/free5gc/nef/internal/logger"
++	"github.com/free5gc/nef/pkg/factory"
++	"github.com/free5gc/openapi/models"
++	"github.com/gin-gonic/gin"
++)
++
++const (
++	// capifLoggedInvokerKey keeps, in the gin context, the API invoker of an
++	// access token of the CAPIF core function that passed its checks: its
++	// request is logged (3GPP TS 23.222 clause 8.19.3 step 1).
++	capifLoggedInvokerKey = "capifLoggedInvoker"
++	// akmaRequestKey keeps, in the gin context, the request of the AKMA API,
++	// for the input parameters of its log.
++	akmaRequestKey = "akmaRequest"
++	// capifLogTimeout is how long the NEF waits for the answer of the CAPIF
++	// core function to Log_API_Invocation.
++	capifLogTimeout = 2 * time.Second
++)
++
++// capifLogWarnInterval is the least time between two warnings of logs lost.
++var capifLogWarnInterval = time.Minute
++
++// capifLogInvocation queues, after the answer, the InvocationLog of a request
++// of the AKMA API whose access token of the CAPIF core function passed its
++// checks (3GPP TS 23.222 clause 8.19.3 step 1; TS 29.222 tables 8.7.4.2.2-1
++// and 8.7.4.2.3-1). start is when the request came. The input parameters
++// are those of the request; there are no output parameters: neither the K_AF
++// nor the GPSI leave the NEF for it.
++func (p *Processor) capifLogInvocation(c *gin.Context, start time.Time) {
++	capif := p.Context().Capif
++	v, _ := c.Get(capifLoggedInvokerKey)
++	id, _ := v.(string)
++	if id == "" || capif.Logs == nil {
++		return
++	}
++	apiId := capif.ApiId()
++	if apiId == "" {
++		// The apiId is mandatory (table 8.7.4.2.3-1).
++		capif.Logs.Lose("the AKMA API is not published")
++		return
++	}
++	cfg := p.Config()
++	latency := int32(time.Since(start) / time.Millisecond)
++	at := start.UTC()
++	protocol := models.CapifProtocol_HTTP_1_1
++	if c.Request.ProtoMajor == 2 {
++		protocol = models.CapifProtocol_HTTP_2
++	}
++	itf := cfg.Capif().Interface
++	entry := models.CapifLog{
++		ApiId:             apiId,
++		ApiName:           factory.ServiceAkma,
++		ApiVersion:        akmaApiVersion,
++		ResourceName:      path.Base(c.Request.URL.Path),
++		Uri:               capifApiRoot(cfg) + c.Request.URL.Path,
++		Protocol:          protocol,
++		Operation:         models.CapifOperation(c.Request.Method),
++		Result:            strconv.Itoa(c.Writer.Status()),
++		InvocationTime:    &at,
++		InvocationLatency: &latency,
++		SrcInterface:      capifInterfaceOf(c.Request.RemoteAddr),
++		DestInterface: &models.CapifInterfaceDescription{
++			Ipv4Addr: itf.Ipv4Addr, Fqdn: itf.Fqdn, Port: int32(itf.Port),
++		},
++	}
++	if v, ok := c.Get(akmaRequestKey); ok {
++		if req, ok := v.(models.AkmaAfKeyRequest); ok {
++			entry.InputParameters = map[string]any{"afId": req.AfId, "aKId": req.AKId, "anonInd": req.AnonInd}
++		}
++	}
++	capif.Logs.Add(models.CapifInvocationLog{
++		AefId:        cfg.Capif().AefId,
++		ApiInvokerId: id,
++		Logs:         []models.CapifLog{entry},
++		// The NEF supports no feature of the API (table 8.7.6-1).
++		SupportedFeatures: "0",
++	})
++}
++
++// capifInterfaceOf is the InterfaceDescription of the address and port of a
++// peer (3GPP TS 29.222 table 8.2.4.2.3-1); nil if it is not one.
++func capifInterfaceOf(addr string) *models.CapifInterfaceDescription {
++	ap, err := netip.ParseAddrPort(addr)
++	if err != nil {
++		return nil
++	}
++	d := &models.CapifInterfaceDescription{Port: int32(ap.Port())}
++	if a := ap.Addr().Unmap(); a.Is4() {
++		d.Ipv4Addr = a.String()
++	} else {
++		d.Ipv6Addr = a.String()
++	}
++	return d
++}
++
++// RunCapifInvocationLogs sends the API invocation logs of the NEF to the
++// CAPIF core function, one by one, until ctx ends (Log_API_Invocation,
++// 3GPP TS 29.222 clause 5.8.2.2). A log that the CAPIF core function does not
++// take is lost, with a warning at most every capifLogWarnInterval.
++func (p *Processor) RunCapifInvocationLogs(ctx context.Context) {
++	capif := p.Context().Capif
++	if capif == nil || capif.Logs == nil {
++		return
++	}
++	cfg := p.Config().Capif()
++	ticker := time.NewTicker(capifLogWarnInterval)
++	defer ticker.Stop()
++	var warned time.Time
++	// warn reports the logs lost, at once when now is true.
++	warn := func(now bool) {
++		if !now && time.Since(warned) < capifLogWarnInterval {
++			return
++		}
++		if n, cause := capif.Logs.TakeLost(); n > 0 {
++			logger.CapifLog.Warnf("%d API invocation logs lost: %s", n, cause)
++			warned = time.Now()
++		}
++	}
++	failing := false
++	for {
++		if ctx.Err() != nil {
++			warn(true)
++			if n := len(capif.Logs.Queue()); n > 0 {
++				logger.CapifLog.Warnf("%d API invocation logs not sent: the NEF stops", n)
++			}
++			return
++		}
++		select {
++		case <-ctx.Done():
++		case <-ticker.C:
++			warn(false)
++		case log := <-capif.Logs.Queue():
++			sendCtx, cancel := context.WithTimeout(ctx, capifLogTimeout)
++			err := p.Consumer().LogApiInvocation(sendCtx, cfg.CcfUri, cfg.AefId, &log)
++			cancel()
++			if err != nil {
++				capif.Logs.Lose("the CCF did not take them: " + err.Error())
++				failing = true
++				warn(false)
++				continue
++			}
++			logger.CapifLog.Debugf("Invocation log of API invoker %s sent to the CCF", log.ApiInvokerId)
++			// The CAPIF core function takes the logs again: those lost
++			// until then, at once.
++			warn(failing)
++			failing = false
++		}
++	}
++}
+diff --git a/internal/sbi/processor/capif_logs_test.go b/internal/sbi/processor/capif_logs_test.go
+new file mode 100644
+index 0000000..9e0484e
+--- /dev/null
++++ b/internal/sbi/processor/capif_logs_test.go
+@@ -0,0 +1,348 @@
++package processor
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	nef_context "github.com/free5gc/nef/internal/context"
++	"github.com/free5gc/nef/internal/logger"
++	"github.com/free5gc/nef/pkg/factory"
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"gopkg.in/h2non/gock.v1"
++)
++
++// syncBuffer keeps the logs written by the goroutines of the NEF.
++type syncBuffer struct {
++	mu  sync.Mutex
++	buf bytes.Buffer
++}
++
++func (b *syncBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Write(p)
++}
++
++func (b *syncBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.String()
++}
++
++// akmaRouter is the AKMA API as the SBI server of the NEF has it: the
++// authorization, then the K_AF request.
++func akmaRouter() *gin.Engine {
++	router := gin.New()
++	router.POST(factory.AkmaResUriPrefix+"/retrieve", func(c *gin.Context) {
++		nefApp.Processor().AkmaAuthorization(c, func(c *gin.Context) {
++			c.AbortWithStatus(http.StatusUnauthorized)
++		})
++	}, func(c *gin.Context) {
++		var req models.AkmaAfKeyRequest
++		if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
++			WriteAkmaProblem(c, openapi.ProblemDetailsMalformedReqSyntax(err.Error()))
++			return
++		}
++		ap := netip.MustParseAddrPort(c.Request.RemoteAddr)
++		nefApp.Processor().RetrieveAkmaApplicationKey(c, &req, ap.Addr().Unmap())
++	})
++	return router
++}
++
++// TestCapifInvocationLog covers the API invocation logs of the NEF (3GPP
++// TS 23.222 clause 8.19.3 step 1; TS 29.222 tables 8.7.4.2.2-1 and
++// 8.7.4.2.3-1): one InvocationLog by request whose access token of the CAPIF
++// core function passed its checks, the request past the usage limit
++// included, with the input parameters of the request and no output
++// parameter.
++func TestCapifInvocationLog(t *testing.T) {
++	key := setCapif(t, true)
++	capif := nefApp.Context().Capif
++	capif.SetApiId("api-1")
++	capif.Logs = nef_context.NewCapifInvocationLogs(10)
++	router := akmaRouter()
++	post := func(auth, body string, http2 bool) *httptest.ResponseRecorder {
++		req := httptest.NewRequest(http.MethodPost, factory.AkmaResUriPrefix+"/retrieve", strings.NewReader(body))
++		req.RemoteAddr = "192.0.2.10:40000"
++		req.Header.Set("Content-Type", "application/json")
++		if auth != "" {
++			req.Header.Set("Authorization", auth)
++		}
++		if http2 {
++			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
++		}
++		w := httptest.NewRecorder()
++		router.ServeHTTP(w, req)
++		return w
++	}
++	next := func(name string) models.CapifLog {
++		t.Helper()
++		select {
++		case l := <-capif.Logs.Queue():
++			require.Equal(t, "nef-aef", l.AefId, name)
++			require.Equal(t, capifInvokerId, l.ApiInvokerId, name)
++			require.Equal(t, "0", l.SupportedFeatures, name)
++			require.Len(t, l.Logs, 1, name)
++			return l.Logs[0]
++		default:
++			t.Fatalf("%s: no InvocationLog", name)
++		}
++		return models.CapifLog{}
++	}
++	none := func(name string) {
++		t.Helper()
++		select {
++		case l := <-capif.Logs.Queue():
++			t.Fatalf("%s: logged %+v", name, l)
++		default:
++		}
++	}
++	auth := "Bearer " + capifToken(t, key, nil, capifClaims())
++	body := `{"afId":"` + akmaAfId + `","aKId":"` + akmaAKId + `"}`
++
++	// The K_AF given.
++	initCCFInvokerInfoStub(capifInvokerId, http.StatusOK, akmaAfId)
++	initNRFDiscAANFStub(true)
++	initAANFRetrieveStub(http.StatusOK, `{"kaf":"`+akmaKaf+`","expiry":"2026-10-19T20:00:00Z"}`)
++	before := time.Now().Add(-time.Millisecond)
++	w := post(auth, body, false)
++	require.Equal(t, http.StatusOK, w.Code)
++	e := next("K_AF")
++	require.Equal(t, "api-1", e.ApiId)
++	require.Equal(t, factory.ServiceAkma, e.ApiName)
++	require.Equal(t, "v1", e.ApiVersion)
++	require.Equal(t, "retrieve", e.ResourceName)
++	require.Equal(t, "http://192.0.2.1:8000"+factory.AkmaResUriPrefix+"/retrieve", e.Uri)
++	require.Equal(t, models.CapifProtocol_HTTP_1_1, e.Protocol)
++	require.Equal(t, models.CapifOperation_POST, e.Operation)
++	require.Equal(t, "200", e.Result)
++	require.NotNil(t, e.InvocationTime)
++	require.Equal(t, time.UTC, e.InvocationTime.Location())
++	require.True(t, e.InvocationTime.After(before) && !e.InvocationTime.After(time.Now()))
++	require.NotNil(t, e.InvocationLatency)
++	require.GreaterOrEqual(t, *e.InvocationLatency, int32(0))
++	require.Equal(t, map[string]any{"afId": akmaAfId, "aKId": akmaAKId, "anonInd": false}, e.InputParameters)
++	require.Nil(t, e.OutputParameters)
++	require.Equal(t, &models.CapifInterfaceDescription{Ipv4Addr: "192.0.2.10", Port: 40000}, e.SrcInterface)
++	require.Equal(t, &models.CapifInterfaceDescription{Ipv4Addr: "192.0.2.1", Port: 8000}, e.DestInterface)
++	raw, err := json.Marshal(e)
++	require.NoError(t, err)
++	require.NotContains(t, string(raw), akmaKaf)
++
++	// Refused by the NEF after the access token: logged, in HTTP/2.
++	w = post(auth, `{"afId":"`+capifOtherAfId+`","aKId":"`+akmaAKId+`","anonInd":true}`, true)
++	require.Equal(t, http.StatusForbidden, w.Code)
++	e = next("AF_ID outside the profile")
++	require.Equal(t, "403", e.Result)
++	require.Equal(t, models.CapifProtocol_HTTP_2, e.Protocol)
++	require.Equal(t, map[string]any{"afId": capifOtherAfId, "aKId": akmaAKId, "anonInd": true}, e.InputParameters)
++	w = post(auth, `{"afId":`, false)
++	require.Equal(t, http.StatusBadRequest, w.Code)
++	e = next("not JSON")
++	require.Equal(t, "400", e.Result)
++	require.Nil(t, e.InputParameters)
++
++	// The access token refused, or none: not logged.
++	expired := capifClaims()
++	expired.Exp = time.Now().Add(-time.Hour).Unix()
++	scope := capifClaims()
++	scope.Scope = "3gpp#nef-aef:3gpp-traffic-influence"
++	const (
++		unknown = "6f708192-a3b4-4c5d-97e8-f90a1b2c3d4e"
++		gone    = "708192a3-b4c5-4d6e-a8f9-0a1b2c3d4e5f"
++		unreach = "8192a3b4-c5d6-4e7f-b90a-1b2c3d4e5f60"
++	)
++	initCCFInvokerInfoStub(unknown, http.StatusNotFound)
++	capif.SetGone(gone, nef_context.CapifGoneOffboarded)
++	of := func(id string) string {
++		c := capifClaims()
++		c.Iss, c.ClientId = id, id
++		return "Bearer " + capifToken(t, key, nil, c)
++	}
++	for name, c := range map[string]struct {
++		auth   string
++		status int
++	}{
++		"no access token":                {"", http.StatusUnauthorized},
++		"expired":                        {"Bearer " + capifToken(t, key, nil, expired), http.StatusUnauthorized},
++		"scope of another API":           {"Bearer " + capifToken(t, key, nil, scope), http.StatusForbidden},
++		"unknown at the CCF":             {of(unknown), http.StatusUnauthorized},
++		"offboarded":                     {of(gone), http.StatusUnauthorized},
++		"the CCF out of reach":           {of(unreach), http.StatusServiceUnavailable},
++		"not an access token of the CCF": {"Bearer x", http.StatusUnauthorized},
++	} {
++		w = post(c.auth, body, false)
++		require.Equal(t, c.status, w.Code, name)
++		none(name)
++	}
++
++	// Past the usage limit: logged, the request not read.
++	capif.SetUsageLimit(1, time.Minute)
++	w = post(auth, `{"afId":`, false)
++	require.Equal(t, http.StatusBadRequest, w.Code)
++	next("under the limit")
++	w = post(auth, body, false)
++	require.Equal(t, http.StatusTooManyRequests, w.Code)
++	e = next("over the limit")
++	require.Equal(t, "429", e.Result)
++	require.Nil(t, e.InputParameters)
++	capif.SetUsageLimit(0, 0)
++
++	// The AKMA API not published: no apiId, the log lost.
++	capif.SetApiId("")
++	w = post(auth, `{"afId":`, false)
++	require.Equal(t, http.StatusBadRequest, w.Code)
++	none("not published")
++	n, cause := capif.Logs.TakeLost()
++	require.Equal(t, 1, n)
++	require.Equal(t, "the AKMA API is not published", cause)
++	capif.SetApiId("api-1")
++
++	// Without the logs of the invocations.
++	capif.Logs = nil
++	w = post(auth, `{"afId":`, false)
++	require.Equal(t, http.StatusBadRequest, w.Code)
++}
++
++// TestCapifInterfaceOf covers the InterfaceDescription of the source of a
++// request (3GPP TS 29.222 table 8.2.4.2.3-1).
++func TestCapifInterfaceOf(t *testing.T) {
++	for addr, want := range map[string]*models.CapifInterfaceDescription{
++		"192.0.2.10:40000":      {Ipv4Addr: "192.0.2.10", Port: 40000},
++		"[::ffff:192.0.2.10]:1": {Ipv4Addr: "192.0.2.10", Port: 1},
++		"[2001:db8::1]:443":     {Ipv6Addr: "2001:db8::1", Port: 443},
++		"pipe":                  nil,
++	} {
++		require.Equal(t, want, capifInterfaceOf(addr), addr)
++	}
++}
++
++// TestCapifInvocationLogSender covers Log_API_Invocation from the NEF (3GPP
++// TS 29.222 clause 5.8.2.2): the logs sent one by one; those that the CAPIF
++// core function does not take, or that do not fit the queue, lost with a
++// warning at the first loss, then at most every capifLogWarnInterval, and
++// at once when the CAPIF core function takes the logs again; those still
++// queued when the NEF stops, not sent.
++func TestCapifInvocationLogSender(t *testing.T) {
++	setCapif(t, false)
++	capif := nefApp.Context().Capif
++	capif.Logs = nef_context.NewCapifInvocationLogs(10)
++	var buf syncBuffer
++	out := logger.Log.Out
++	logger.Log.SetOutput(&buf)
++	defer logger.Log.SetOutput(out)
++
++	invocationLog := func(result string) models.CapifInvocationLog {
++		return models.CapifInvocationLog{
++			AefId: "nef-aef", ApiInvokerId: capifInvokerId, SupportedFeatures: "0",
++			Logs: []models.CapifLog{{
++				ApiId: "api-1", ApiName: factory.ServiceAkma, ApiVersion: "v1", ResourceName: "retrieve",
++				Protocol: models.CapifProtocol_HTTP_1_1, Operation: models.CapifOperation_POST, Result: result,
++			}},
++		}
++	}
++	got := make(chan models.CapifInvocationLog, 10)
++	// ccf answers the next Log_API_Invocation with status.
++	ccf := func(status int) {
++		r := gock.New(capifCcfUri + "/api-invocation-logs/v1").
++			Post("/nef-aef/logs").
++			MatchType("json").
++			AddMatcher(func(req *http.Request, _ *gock.Request) (bool, error) {
++				body, err := io.ReadAll(req.Body)
++				if err != nil {
++					return false, err
++				}
++				req.Body = io.NopCloser(bytes.NewReader(body))
++				var l models.CapifInvocationLog
++				if err := json.Unmarshal(body, &l); err != nil {
++					return false, err
++				}
++				got <- l
++				return true, nil
++			})
++		if status == http.StatusCreated {
++			r.Reply(status).SetHeader("Location", capifCcfUri+"/api-invocation-logs/v1/nef-aef/logs/1").
++				JSON(invocationLog("200"))
++			return
++		}
++		r.Reply(status).SetHeader("Content-Type", "application/problem+json").
++			BodyString(fmt.Sprintf(`{"status":%d}`, status))
++	}
++	sent := func(name, result string) {
++		t.Helper()
++		select {
++		case l := <-got:
++			require.Equal(t, capifInvokerId, l.ApiInvokerId, name)
++			require.Equal(t, result, l.Logs[0].Result, name)
++		case <-time.After(5 * time.Second):
++			t.Fatalf("%s: not sent", name)
++		}
++	}
++	warned := func(name, warning string, count int) {
++		t.Helper()
++		deadline := time.Now().Add(5 * time.Second)
++		for strings.Count(buf.String(), warning) != count {
++			if time.Now().After(deadline) {
++				t.Fatalf("%s: %d times %q in\n%s", name, count, warning, buf.String())
++			}
++			time.Sleep(5 * time.Millisecond)
++		}
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		nefApp.Processor().RunCapifInvocationLogs(ctx)
++	}()
++	stop := func() {
++		cancel()
++		<-done
++	}
++	defer stop()
++
++	ccf(http.StatusCreated)
++	capif.Logs.Add(invocationLog("200"))
++	sent("taken", "200")
++
++	const notTaken = " API invocation logs lost: the CCF did not take them: "
++	ccf(http.StatusInternalServerError)
++	capif.Logs.Add(invocationLog("403"))
++	sent("refused", "403")
++	warned("the first loss", "1"+notTaken, 1)
++	for range 2 {
++		ccf(http.StatusInternalServerError)
++	}
++	capif.Logs.Add(invocationLog("200"))
++	capif.Logs.Add(invocationLog("401"))
++	sent("refused again", "200")
++	sent("refused again", "401")
++	ccf(http.StatusCreated)
++	capif.Logs.Add(invocationLog("429"))
++	sent("taken again", "429")
++	warned("taken again", "2"+notTaken, 1)
++	stop()
++	require.Equal(t, 2, strings.Count(buf.String(), "API invocation logs lost"))
++
++	// The queue full, and the NEF stopped.
++	capif.Logs = nef_context.NewCapifInvocationLogs(2)
++	for range 3 {
++		capif.Logs.Add(invocationLog("200"))
++	}
++	nefApp.Processor().RunCapifInvocationLogs(ctx)
++	require.Contains(t, buf.String(), "1 API invocation logs lost: the queue is full")
++	require.Contains(t, buf.String(), "2 API invocation logs not sent: the NEF stops")
++	require.Len(t, got, 0)
++}
+diff --git a/pkg/factory/capif_test.go b/pkg/factory/capif_test.go
+index 45afdaa..63af517 100644
+--- a/pkg/factory/capif_test.go
++++ b/pkg/factory/capif_test.go
+@@ -133,6 +133,18 @@ func TestCapifUsageLimit(t *testing.T) {
+ 	require.Equal(t, time.Minute, period)
+ }
+ 
++// TestCapifInvocationLogs covers the logs of the invocations at the CAPIF core
++// function: on by default.
++func TestCapifInvocationLogs(t *testing.T) {
++	c := capifConfig(ServiceAkma).Configuration.Capif
++	require.True(t, c.LogsInvocations())
++	off, on := false, true
++	c.InvocationLogs = &off
++	require.False(t, c.LogsInvocations())
++	c.InvocationLogs = &on
++	require.True(t, c.LogsInvocations())
++}
++
+ // TestAkmaSourceAddresses covers the source addresses of the AKMA policy: they
+ // are optional with CAPIF only.
+ func TestAkmaSourceAddresses(t *testing.T) {
+diff --git a/pkg/factory/config.go b/pkg/factory/config.go
+index 7f48d78..683ba29 100644
+--- a/pkg/factory/config.go
++++ b/pkg/factory/config.go
+@@ -196,6 +196,16 @@ type Capif struct {
+ 	// the NEF asks the CAPIF core function to revoke the authorization of the
+ 	// API invoker (3GPP TS 23.222 clause 8.23.1). Without it, no limit.
+ 	UsageLimit *CapifUsageLimit `yaml:"usageLimit,omitempty" valid:"optional"`
++	// InvocationLogs has the NEF log the invocations of the AKMA API at the
++	// CAPIF core function (Log_API_Invocation, 3GPP TS 29.222 clause 5.8);
++	// true when not given.
++	InvocationLogs *bool `yaml:"invocationLogs,omitempty" valid:"optional"`
++}
++
++// LogsInvocations tells whether the NEF logs the invocations of the AKMA API
++// at the CAPIF core function.
++func (c *Capif) LogsInvocations() bool {
++	return c.InvocationLogs == nil || *c.InvocationLogs
+ }
+ 
+ // CapifUsageLimit is how many requests "retrieve" with an accepted access
+diff --git a/pkg/service/init.go b/pkg/service/init.go
+index 0e50569..248749b 100644
+--- a/pkg/service/init.go
++++ b/pkg/service/init.go
+@@ -246,6 +246,9 @@ func (a *NefApp) Start() error {
+ 			defer close(a.capifDone)
+ 			a.proc.RunCapifPublication(a.ctx)
+ 		}()
++		// The NEF as API exposing function logs the invocations of the AKMA
++		// API at the CAPIF core function (TS 29.222 clause 5.8).
++		go a.proc.RunCapifInvocationLogs(a.ctx)
+ 	}
+ 
+ 	a.WaitRoutineStopped()

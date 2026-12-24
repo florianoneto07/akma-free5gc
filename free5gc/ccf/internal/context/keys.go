@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -91,6 +92,33 @@ func loadCertificate(path string) (*x509.Certificate, string, error) {
 		return nil, "", fmt.Errorf("%s: %w", path, err)
 	}
 	return cert, string(pem.EncodeToMemory(block)), nil
+}
+
+// oidOAuthAccessTokenSigning is id-kp-oauthAccessTokenSigning (RFC 9509
+// cl. 3), the extended key usage of the certificates that sign access tokens
+// (TS 33.310 table 6.1.3c.3-2).
+var oidOAuthAccessTokenSigning = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 39}
+
+// checkTokenCertificate checks the certificate of the key of the access
+// tokens: it certifies pub, the CA of the CCF issued it, and it has the key
+// usage digitalSignature and id-kp-oauthAccessTokenSigning (TS 33.310
+// table 6.1.3c.3-2; RFC 9509 cl. 3).
+func checkTokenCertificate(cert, ca *x509.Certificate, pub *ecdsa.PublicKey) error {
+	if certPub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !certPub.Equal(pub) {
+		return errors.New("not the certificate of token.key")
+	}
+	if err := cert.CheckSignatureFrom(ca); err != nil {
+		return fmt.Errorf("not issued by the CA of the CCF: %w", err)
+	}
+	if cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return errors.New("no key usage digitalSignature")
+	}
+	for _, oid := range cert.UnknownExtKeyUsage {
+		if oid.Equal(oidOAuthAccessTokenSigning) {
+			return nil
+		}
+	}
+	return errors.New("no extended key usage id-kp-oauthAccessTokenSigning (RFC 9509)")
 }
 
 // maxInvokerRSABits bounds the RSA keys of the API invokers. TS 33.310

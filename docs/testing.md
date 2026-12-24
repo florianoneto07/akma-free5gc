@@ -15,11 +15,19 @@ TS 33.535 publishes no test vectors. `shared/akma/testdata/vectors.json` is gene
 | `ua-tls13` | same UE as `testbed-ue`, with the Ua\* identifier of TLS 1.3 PSK (TS 33.220 H.3): same K_AKMA, different K_AF |
 | `nfkc-composed`, `nfkc-decomposed`, `nfkc-fullwidth` | non-ASCII FQDNs that NFKC (TS 33.220 B.2.1.2) makes equal |
 
-The file also has the expected equalities between vectors and two counterexamples: the SUPI with its `imsi-` prefix fed to the KDF, and the AfId transport string used as the KDF parameter. Each gives a wrong key without any error.
+`supi_type_vectors` has the other types of SUPI (TS 33.501 A.7.0; TS 23.003 cl. 28.7.2, 28.15.2 and 28.16.4), where the KDF takes the NAI without its prefix, and the A-KID has the realm of the NAI:
 
-Apart from `worked-example`, each K_AUSF is `SHA-256("akma-free5gc test vector: <label>")`. The label is `testbed-ue` for the vectors of that UE (`testbed-ue`, `ua-tls13` and the three NFKC vectors), and the vector name for `rid-012` and `mnc-3-digits`.
+| Vector | What it covers |
+|---|---|
+| `supi-nai`, `supi-gci`, `supi-gli` | a network specific identifier, a GCI and a GLI |
+| `supi-nai-nfkc` | a username in fullwidth letters, which NFKC makes equal to the one of `supi-nai` |
+| `supi-nai-as-gci` | the NAI of `supi-gci` with the `nai-` prefix: the type is not in the KDF, so the keys are the same |
 
-Four implementations agree on the vectors:
+The file also has the expected equalities between vectors and three counterexamples: a SUPI with its `imsi-` or `nai-` prefix fed to the KDF, and the AfId transport string used as the KDF parameter. Each gives a wrong key without any error.
+
+Apart from `worked-example`, each K_AUSF is `SHA-256("akma-free5gc test vector: <label>")`. The label is `testbed-ue` for the vectors of that UE (`testbed-ue`, `ua-tls13` and the three NFKC vectors), `supi-nai` and `supi-gci` for the two vectors of each of them, and the vector name for the others.
+
+Four implementations agree on the vectors, the last one without the other types of SUPI, which UERANSIM does not have:
 
 - the Python oracle;
 - `shared/akma`;
@@ -66,12 +74,12 @@ cd af && go test -tags wolfssl ./...
 
 | Module | What the tests cover |
 |---|---|
-| `shared/akma` | KDF, SUPI as parameter, A-KID, AF_ID, encodings, against the vectors |
+| `shared/akma` | KDF, SUPI of the four types as parameter, A-KID, AF_ID, encodings, against the vectors |
 | `shared/crosscheck` | the KDF against `ueauth.GetKDFValue` of `free5gc/util` |
-| `free5gc/aanf` | configuration, the FQDN required with `https`; storage; the checks of the access tokens and the scopes of each operation; the policies by certificate; the three operations and every error code, with hand-built HTTP/2 frames for 411; the heart-beat, the registration again on 404, and the headers of TS 29.500; no key in the log at `trace` level |
-| `free5gc/ccf` | configuration; the onboarding credential; the JWS of the tokens; every operation of the CCF and its errors, mutual TLS on both servers, the CRL of its CA at offboarding |
-| `free5gc/crl` | the files served, `HEAD`, 404 for anything else, no directory listing |
-| `af` | the Digest computations against the vectors; the checks of the AF in order; the client refusing a bad `rspauth`; K_AF expiry; the AAnF and NEF clients over mutual TLS; the API invoker of CAPIF and the CRL of the CCF; no key in the log. K.2: the AF_ID of the cipher suite at the UE and at the AAnF, a certificate or a `realm` of another FQDN, tickets refused after 24 hours. With `-tags wolfssl`: TLS and DTLS 1.2 and 1.3 with PSK, the DTLS cookies (no key lookup before the client returns it), the extensions and cipher suites on the wire (`psk_dhe_ke` only, no early data, EMS, `renegotiation_info`, SNI), wrong key, unknown identity, `psk_ke` only and another server name refused, resumption bound to the expiry of the key, `net/http` on top, OpenSSL as an independent client, and the AF profiles end to end with the client |
+| `free5gc/aanf` | configuration, the FQDN required with `https`; storage; the checks of the access tokens and the scopes of each operation; the policies by certificate; the three operations and every error code, with hand-built HTTP/2 frames for 411; the GPSI from the UDM, its policy and `AKMA_GPSI_Support`; the heart-beat, the registration again on 404, and the headers of TS 29.500; no key in the log at `trace` level |
+| `free5gc/ccf` | configuration; the onboarding credential; the JWS of the tokens; every operation of the CCF and its errors, mutual TLS on its servers, the CRL of its CA at offboarding; the subscriptions and the notifications of events, the revocation of an API invoker, the invocation logs and their audit |
+| `free5gc/crl` | the CRLs over HTTP, `HEAD`, 404 for anything else, no directory listing; the OCSP responder, its statuses and malformed requests; the LDAPv3 directory, its searches, limits and malformed messages, and `ldapsearch` as an independent client |
+| `af` | the Digest computations against the vectors; the checks of the AF in order; the client refusing a bad `rspauth`; K_AF expiry; the AAnF and NEF clients over mutual TLS; the AAnF chosen by the Routing Indicator and the CCF by the home network; the GPSI; the API invoker of CAPIF, its notifications and the CRL of the CCF; no key in the log. K.2: the AF_ID of the cipher suite at the UE and at the AAnF, a certificate or a `realm` of another FQDN, tickets refused after 24 hours; the OCSP response of the AF and its check in the client, the CRL without it, by LDAPv3 and HTTP, and a resumed session. With `-tags wolfssl`: TLS and DTLS 1.2 and 1.3 with PSK, the DTLS cookies (no key lookup before the client returns it), the extensions and cipher suites on the wire (`psk_dhe_ke` only, no early data, EMS, `renegotiation_info`, SNI), wrong key, unknown identity, `psk_ke` only and another server name refused, resumption bound to the expiry of the key, `net/http` on top, OpenSSL as an independent client, and the AF profiles end to end with the client |
 
 With the patches applied on the free5GC host:
 
@@ -80,10 +88,14 @@ cd ~/free5gc/NFs/ausf && go test ./internal/sbi/processor/
 ```
 
 ```bash
-cd ~/free5gc/NFs/nef && go test ./internal/sbi/processor/
+cd ~/free5gc/NFs/udm && go test ./internal/sbi/processor/
 ```
 
-The AUSF tests cover the AKMA key info built from the vectors, its errors, that the registration does not block the authentication, the default Routing Indicator, the reuse of the search and the headers sent to the AAnF. The NEF tests cover the answers of the AKMA API against a fake NRF and AAnF, the token of the CCF, the same search rules, and that neither `supi` nor a key comes out. Each NF patched by a `*-fqdn-required` patch has a test of its configuration (`pkg/factory/config_fqdn_test.go`).
+```bash
+cd ~/free5gc/NFs/nef && go test ./internal/... ./pkg/factory/
+```
+
+The AUSF tests cover the AKMA key info built from the vectors, its errors, that the registration does not block the authentication, the default Routing Indicator, the reuse of the search and the headers sent to the AAnF. The UDM tests cover the AKMA indication, `trigger-auth` and the identifier translation. The NEF tests cover the answers of the AKMA API against a fake NRF, AAnF and UDM, the token of the CCF, the events, the usage limit, the revocation and the invocation logs of CAPIF, the same search rules, and that neither `supi` nor a key comes out. Each NF patched by a `*-fqdn-required` patch has a test of its configuration (`pkg/factory/config_fqdn_test.go`).
 
 ## 3. free5GC test bench
 
@@ -105,7 +117,7 @@ cd ~/free5gc/test && go test -v -count=1 -run TestAkma .
 ~/UERANSIM/build/nr-akma-selftest ~/akma-free5gc/shared/akma/testdata/vectors.json
 ```
 
-Expected: `5 passed, 3 refused (FQDN not ASCII), 0 failed`. The UE does not apply NFKC and refuses a non-ASCII FQDN; for those three vectors it checks K_AKMA and the A-KID and expects the refusal of K_AF.
+Expected: `8 vectors passed, 0 failed; 15 FQDN checks passed, 0 failed`. The ME applies NFKC to the FQDN of the AF_ID (TS 33.220 B.2.1.2). The FQDN checks are the names it takes or refuses after that: a full stop in another script, a label too long, a space, a string that is not UTF-8.
 
 ## 5. End-to-end run
 
@@ -116,15 +128,22 @@ Expected: `5 passed, 3 refused (FQDN not ASCII), 0 failed`. The UE does not appl
 - the registration at the AAnF;
 - K_AF to the AF, directly and through the NEF, with the AF as API invoker of the CCF;
 - Ua\* from the UE over the user plane, over every profile of TS 24.109 Annex K and TS 33.535 Annexes C and D;
-- mutual TLS on every port of the SBI, the certificates, the CRL, and the identity in the tokens and in the policies.
+- the GPSI of a UE, from the UDM to the NEF, to the AAnF and to the AFs;
+- the events, the revocation, the invocation logs and the audit of CAPIF;
+- mutual TLS on every port of the SBI, the certificates, and the identity in the tokens and in the policies;
+- the OCSP responses that each server staples and the CRLs, by LDAPv3 and HTTP, on the SBI, in CAPIF and on K.2.
 
 It runs on the AF host and drives the free5GC host by SSH. There, it asks for the `sudo` password **once**: the remote part (`af/scripts/e2e-remote.sh`) runs in a single `ssh -t` session, because free5GC (the UPF), the namespace and the UE need root.
 
-The two hosts sync on marker files at three points (A, B, C). At each one the remote part waits while the AF host runs the checks that have to start from it: the AAnF authorizes K_AF by AF_ID and the client certificate of the AF, which only the AF host has.
+The two hosts sync on marker files at five points (OC, K2, A, B, C). At each one the remote part waits while the AF host runs the checks that have to start from it: the AAnF, for example, authorizes K_AF by AF_ID and the client certificate of the AF, which only the AF host has.
 
 ### 5.1 Run
 
-Prerequisites: [install.md](install.md), parts 3 to 7, sections 9.1 and 11.1, part 12 (the CCF) and part 13 (TLS), with `kakmaRefresh: 0` in the installed `aanfcfg.yaml`. Then, on the AF host:
+Prerequisites: [install.md](install.md), parts 3 to 7, sections 9.1 and 11.1, part 12 (the CCF) and part 13 (TLS), with `kakmaRefresh: 0` in the installed `aanfcfg.yaml`; `ldap-utils` on the AF host, `tcpdump` and `curl` on the free5GC host; the ports of [install.md](install.md#81-prepare), section 8.1, free on the AF host and open to the free5GC host. Then, on the AF host:
+
+```bash
+af/scripts/make-test-ca.sh
+```
 
 ```bash
 af/scripts/build-af.sh
@@ -138,7 +157,7 @@ free5gc/scripts/build-aanf.sh
 af/scripts/e2e.sh user@192.168.16.130
 ```
 
-The argument is the free5GC host, `user@address`, or `FREE5GC_HOST` when absent. The URI of the AAnF comes from `aanfUri` in `af/config/afcfg.yaml`. Before it starts, the script checks that this is the `sbi.fqdn` of the `~/free5gc/config/aanfcfg.yaml` installed on the free5GC host, and stops if not. It copies the certificates of the AF host from the free5GC host to `af/build/sba/`, and the CA of the CCF and an onboarding credential to `af/build/capif/`. The external AFs discover the NEF at the CCF. The extra AFs listen on the address of `listen` in `afcfg.yaml`.
+The argument is the free5GC host, `user@address`, or `FREE5GC_HOST` when absent. The URI of the AAnF comes from the first `uri` of `aanfList` in `af/config/afcfg.yaml`. Before it starts, the script checks that this is the `sbi.fqdn` of the `~/free5gc/config/aanfcfg.yaml` installed on the free5GC host, and stops if not. It copies the certificates of the AF host from the free5GC host to `af/build/sba/`, and the CA of the CCF and an onboarding credential to `af/build/capif/`. It starts the revocation service of the CA of K.2 before the AF, and stops it at the end. The external AFs discover the NEF at the CCF. The extra AFs listen on the address of `listen` in `afcfg.yaml`.
 
 Check D03 runs `openssl s_client` as the UE over DTLS 1.3. The OpenSSL of Ubuntu 24.04, 3.0, has no DTLS 1.3 in `s_client`; 4.1 has it. Build it apart, outside the repository; the check was done with 4.1.0-beta2:
 
@@ -209,31 +228,36 @@ With `--keep`, free5GC, the gNB and the UE stay up at the end. The files go to `
 | `remote/` | `free5gc.log`, `ue.log`, `gnb.log`, outputs of the Ua\* client and of `seed`, `state` (the A-KIDs) |
 | `af.log`, `af-*.log` | the AF, and the extra AFs, among them the AF in CAPIF mode |
 
-The exit code is 0 only when no check fails; a skipped check is not a failure. It takes about five minutes and runs 333 checks: 209 on the free5GC host and 124 on the AF host. Without `OPENSSL_DTLS13` and `LIBCOAP_CLIENT`: `330 passed, 0 failed, 3 skipped`.
+The exit code is 0 only when no check fails; a skipped check is not a failure. It takes about five minutes and runs 469 checks: 263 on the free5GC host and 206 on the AF host. Without `OPENSSL_DTLS13` and `LIBCOAP_CLIENT`: `466 passed, 0 failed, 3 skipped`.
 
 ### 5.2 Groups
 
 | Group | Where | What it checks |
 |---|---|---|
 | S | AF host, before the run | self-test of the ME against the vectors |
-| R1 | free5GC host | N6 NAT, namespace of the UE, `linkIp` of the gNB, AKMA subscription, no NF profile of an earlier run at the NRF; the CRL signed for the run and the CRL service up; free5GC with `-crl -aanf -ccf`, the gNB and the UE up; the CCF up, `3gpp-akma` published by the NEF at the CCF and the onboarding credential of the AF issued |
-| R1s | free5GC host | the mutual TLS of the SBI (section 5.6): each port, the identity in the tokens and in the policies, the profiles of the certificates, `seed` against an `openssl s_server`; the fixes of section 5.7 that run there |
-| R2 | free5GC host | registration; A-KID of the UE = of the AUSF = of the AAnF; Ua\* from the UE over the user plane, 3 requests |
-| R2k | free5GC host | the key service of the ME (TS 33.535 cl. 4.4.3): `uaclient` got the K_AF of its AF_ID; another AF_ID, another user and `nr-cli akma-kaf` are refused; a configuration that gives one AF_ID to two applications does not start |
-| R2t | free5GC host | Ua\* from the UE over the TLS profiles, with the K_AF of the ME for the AF_ID of each profile and cipher suite: K.2 in TLS 1.3 (two connections, the second resumed) and in TLS 1.2; PSK TLS 1.3 and PSK TLS 1.2, two connections each; a ClientHello with `psk_ke` only refused |
+| R1 | free5GC host | N6 NAT, namespace of the UE, `linkIp` of the gNB, AKMA subscription, no NF profile of an earlier run at the NRF; the CRL signed for the run, and the revocation service and its directory up; free5GC with `-crl -aanf -ccf`, the gNB and the UE up; the CCF up, `3gpp-akma` published by the NEF at the CCF, the NEF subscribed to the events of the CCF, and the onboarding credential of the AF issued |
+| R1s | free5GC host | the mutual TLS of the SBI (section 5.6): each port, the identity in the tokens and in the policies, the profiles of the certificates, `seed` against an `openssl s_server`; the OCSP responses, the CRLs, and the revocation service without its directory and stopped (section 5.9); the fixes of section 5.7 that run there |
+| OC (sync point OC) | AF host | the OCSP responders and the directories of both hosts, and the responses that the CCF and the AF staple (section 5.9) |
+| R1m | free5GC host | the identifier translation of the UDM (section 5.8) |
+| R2 | free5GC host | registration; A-KID of the UE = of the AUSF = of the AAnF; Ua\* from the UE over the user plane, 3 requests; the headers of the AF at the AAnF |
+| R2k | free5GC host | the key service of the ME (TS 33.535 cl. 4.4.3): `uaclient` got the K_AF of its AF_ID; another AF_ID, another user and `nr-cli akma-kaf` are refused; a configuration that gives one AF_ID to two applications does not start; the FQDN in NFKC (section 5.10) |
+| R2t | free5GC host | Ua\* from the UE over the TLS profiles, with the K_AF of the ME for the AF_ID of each profile and cipher suite: K.2 in TLS 1.3 (two connections, the second resumed) and in TLS 1.2; PSK TLS 1.3 and PSK TLS 1.2, two connections each; a ClientHello with `psk_ke` only refused; on K.2, the check of the revocation of the certificate of the AF (section 5.9) |
+| K2 (sync point K2) | AF host | three `openssl s_server` on port 8457, with the certificates and responses of check OC15 |
 | R2d | free5GC host | Ua\* from the UE over the DTLS profiles, with CoAP: DTLS 1.3 with the AF_ID `…0100000009` and DTLS 1.2 with `…010001D001`, two associations each, the second resumed; a ClientHello with `psk_ke` only refused |
 | R2o | free5GC host | Ua\* from the UE over OSCORE: `POST /akma` in CBOR and two protected requests in one context, AF_ID `…0100000008`; the context renewed by RFC 8613 Appendix B.2 before each request; a new `POST` for each request |
 | N (point A) | AF host | negative tests of the AAnF API, of `register-anchorkey`, of the RID and of the AF; anonymous access directly at the AAnF; the headers of the answers of the AAnF |
 | S (point A) | AF host | the mutual TLS of the SBI from the AF host, at the AAnF and at the NEF (section 5.6) |
 | E (point A) | AF host | three external AFs, API invokers of the CCF (external on 8083, external anonymous on 8084, external with PSK TLS 1.3 on 8456), and an internal anonymous AF on 8085; the NEF API (section 5.4) |
-| CP (point A) | AF host | the AF in CAPIF mode on 8086, and a second invoker in Python (section 5.5) |
+| CP (point A) | AF host | the AF in CAPIF mode on 8086, and API invokers and an API management function in Python (section 5.5) |
+| M (point A) | AF host | the GPSI through the NEF and from the AAnF, with an external AF on 8087 and an internal one on 8088 (section 5.8) |
+| H, I (point A) | AF host | the types of SUPI, the certificate of K.2, and the AAnF and the CCF that the AF chooses (section 5.10) |
 | D (point A) | AF host | what the AF saw of R2d; DTLS 1.3 with `openssl s_client` of OpenSSL 4.1 as the UE, sending the CoAP GET (with `OPENSSL_DTLS13`; skipped without it); unknown A-KID and K_AF of another AF_ID refused |
 | O (point A) | AF host | what the AF saw of R2o (four contexts, one AAnF query, six requests served, two renewals); `coap-client` of libcoap as the UE, with the request and the context computed by `oscore-check.py` (with `LIBCOAP_CLIENT`; skipped without it); an OSC-INP with another algorithm, an unknown A-KID and the K_AF of another AF_ID refused; K_AF expiry with `refetch` and `reject`, on the AFs with a shifted clock |
 | T (point A) | AF host | what the AF saw of R2t (the AF_ID of each cipher suite, the resumptions); PSK TLS 1.3 with `openssl s_client` as the UE; refusals (K_AF of another AF_ID, unknown A-KID, `psk_ke`, certificate of another FQDN, AF_ID outside the policy of the AAnF); K_AF expiry in a TLS session, with the `refetch` and `reject` policies |
 | R2n | free5GC host | Ua\* from the UE with the four extra AFs, the last one over PSK TLS 1.3; the AAnF hands K_AF through the NEF; the NEF relays it and does not log the SUPI; the `User-Agent` of the AUSF and of the NEF at the AAnF, `ApplicationKey_Get` from the NEF, and the reuse of the search |
 | R2c | free5GC host | Ua\* from the UE with the AF in CAPIF mode; the NEF accepts the token of the CCF |
 | R3 | free5GC host | new authentication: new A-KID, context replaced, Ua\* with the new one; Ua\* with the previous A-KID and K_AF, still accepted by the AF until `expiry` |
-| B (point B) | AF host | the external AFs offboard from the CCF; the AAnF refuses the previous A-KID and accepts the new one |
+| B (point B) | AF host | the AF in CAPIF mode revoked by `ccf revoke`; the external AFs offboard from the CCF; the AAnF refuses the previous A-KID and accepts the new one |
 | R4 | free5GC host | the heart-beat of the AAnF; AAnF down during a primary authentication: the authentication succeeds, the registration fails |
 | R5 | free5GC host | subscriber without an AKMA subscription, then restored |
 | R6 | free5GC host | `remove-context`, and again (404) |
@@ -265,7 +289,7 @@ The exit code is 0 only when no check fails; a skipped check is not a failure. I
 
 `af/scripts/negative/aanf_api.py` runs N01 to N16 with raw HTTP/1.1 requests over mutual TLS, with the certificate of the AF, without the Go code of this repository. The `register-anchorkey` cases need a token and use `seed` on the free5GC host, with the test options `--gpsi` and `--k-akma`.
 
-The RID, clock and Ua\* cases use contexts seeded with the `rid-012` and `mnc-3-digits` vectors, of other SUPIs, so as not to touch the context of the real UE; the script removes them afterwards. The shifted clock comes from the test option `clockOffset` of the AF, which does not touch the system clock. Those AFs listen on ports 8081 and 8082.
+The RID, clock and Ua\* cases use contexts seeded with other vectors, of other SUPIs, so as not to touch the context of the real UE; the script removes them afterwards. The shifted clock comes from the test option `clockOffset` of the AF, which does not touch the system clock. Those AFs listen on ports 8081 and 8082.
 
 ### 5.4 NEF API and anonymous access
 
@@ -289,7 +313,11 @@ The RID, clock and Ua\* cases use contexts seeded with the `rid-012` and `mnc-3-
 
 ### 5.5 CAPIF
 
-`af/scripts/negative/capif_api.py` is a second API invoker, independent of the Go code of this repository. It sends raw HTTP/1.1 requests over TLS with the `ssl` module of Python to the CCF and to the NEF, and uses the OpenSSL command line for its key pair.
+`af/scripts/negative/capif_api.py` is independent of the Go code of this repository. It sends raw HTTP/1.1 requests over TLS with the `ssl` module of Python to the CCF and to the NEF, and uses the OpenSSL command line for its key pairs. It has three roles:
+
+- a second API invoker, next to the AF in CAPIF mode;
+- two test invokers for the revocation, notified on port 8091;
+- the API management function of the provider of the NEF (TS 23.222 cl. 6.3.6), at CAPIF-5 with the certificate `capif-mgmt`, notified on port 8092.
 
 | Check | Case | Expected |
 |---|---|---|
@@ -298,6 +326,7 @@ The RID, clock and Ua\* cases use contexts seeded with the `rid-012` and `mnc-3-
 | CP02 | discovery | `apiRoot` `https://nef.5gc.mnc093.mcc208.3gppnetwork.org:8000`, `aefId` `nef-aef`, `[OAUTH]` |
 | CP03, CP04 | security method; `check-authentication` at the NEF | `201` with `OAUTH`; `200` |
 | CP05 | token | `Bearer` and `no-store`; `iss` = `client_id` = API invoker ID; `scope`; `exp` = now + `expires_in` |
+| H02 | header of the token | `ES256`, `kid` and the `x5t#S256` of `ccf-token.pem` |
 | CP06, CP07 | K_AF through the NEF with the token of the CCF, normal and anonymous | the K_AF of the AAnF, without `supi` and `gpsi` |
 | CP08 | onboarding without a credential; with a tampered credential | `401` with `WWW-Authenticate: Bearer` |
 | CP09, CP10 | discovery without a certificate; with the `api-invoker-id` of the Go AF | `403` |
@@ -307,6 +336,21 @@ The RID, clock and Ua\* cases use contexts seeded with the `rid-012` and `mnc-3-
 | CP18 | offboarding; a token asked afterwards | `204`; the certificate, revoked at offboarding, is refused in the handshake |
 | CP19 | the AF in CAPIF mode offboards at the end (point B) | a line in the log of the AF |
 | CP20 | logs of free5GC (CCF and NEF) and of the AF | no token, credential, onboarding secret or private key |
+| CP21 | the subscription of the NEF at the CCF, at its start | `API_INVOKER_OFFBOARDED` and `API_INVOKER_AUTHORIZATION_REVOKED`, in the logs of both |
+| CP22 | the management function subscribes to the events of the invokers and of the invocations, with `immRep` | `201`, `Location`, `supportedFeatures` `"4"`; the immediate `API_INVOKER_ONBOARDED` names the AF in CAPIF mode |
+| CP23 | the onboarding of CP01 | `API_INVOKER_ONBOARDED` to the management function |
+| CP24 | `PUT` and `PATCH` of a second subscription; `DELETE`, twice | `200`, `200`, `204`, `404 SUBSCRIPTION_NOT_FOUND` |
+| CP25 | the offboarding of CP18, with a TLS connection of the invoker open at the NEF | `API_INVOKER_OFFBOARDED` to the management function and to the NEF, which deletes its data and closes the connection |
+| CP26 | an event that the CCF does not detect; an invoker subscribing to `API_INVOKER_ONBOARDED`; the management function as `nef-aef` | `400 MANDATORY_IE_INCORRECT`; `403`; `403` |
+| CP27 | 21 K_AF requests in a row of a test invoker, with `usageLimit` at 20 per minute | 20 times `200`, then `401 invalid_token`; `OVERLIMIT_USAGE` to the invoker, `API_INVOKER_AUTHORIZATION_REVOKED` to the management function |
+| CP28 | the security method and a token for that invoker | `201` without `selSecurityMethod`; `400 invalid_scope` |
+| CP29 | the management function revokes the other test invoker, with a TLS connection open at the NEF | `200`, with the `200` of the NEF; `UNEXPECTED_REASON` to the invoker; the connection closed; its token `401 invalid_token` |
+| CP30 | `ccf revoke` of the AF in CAPIF mode, then Ua\* with an A-KID it has no K_AF for (point B) | the AF drops its token; `503 AANF_UNAVAILABLE` |
+| CP31 | the K_AF requests of the invoker of CP01 | eight invocation logs at the CCF, none lost |
+| CP32 | the audit of those logs by invoker and time range; without a filter; of an unknown invoker | `200`, six logs with `200` and two with `403`, without `outputParameters`; `400`; `404` |
+| CP33 | the audit with the certificate of an AF of the operator | `403` |
+| CP34 | the events of those invocations | six `SERVICE_API_INVOCATION_SUCCESS` and two `SERVICE_API_INVOCATION_FAILURE`, each with its log |
+| CP35 | the answers of the audit; the logs of the CCF, of the NEF and of the AFs in CAPIF mode | no K_AF, GPSI or SUPI; no token, onboarding secret or private key |
 
 ### 5.6 TLS of the SBI
 
@@ -351,7 +395,72 @@ The RID, clock and Ua\* cases use contexts seeded with the `rid-012` and `mnc-3-
 | G11 | `e2e-remote.sh`, R2n | the repeated requests to the NEF | `(search result reused)` on a line of the NEF |
 | G12 | `aanf_api.py`, point A | an error answer of the AAnF to the certificate `af1` (F31) | `Server: AANF-<NF instance ID>` and `3gpp-Sbi-NF-Peer-Info: srcinst=<AAnF>; dstinst=<af1>` |
 
-### 5.8 Notes
+### 5.8 GPSI
+
+The identity data are of test subscribers, written in the UDR by `free5gc/scripts/provision-gpsi.sh` and deleted at the end of each step. `af/scripts/negative/udm_sdm.py` asks the UDM as an NF, with a certificate of the SBI and a token of the NRF; `capif_api.py` asks the NEF, and `aanf_api.py --gpsi` the AAnF.
+
+| Check | Case | Expected |
+|---|---|---|
+| M01 | the GPSI of a SUPI at the UDM | `200`, the first GPSI of the data |
+| M02, M03 | with `requested-gpsi-type=EXT_ID`; with the `af-id` of an AF that has a GPSI of its own | the External Identifier; the GPSI of that AF, without `additionalGpsis` |
+| M04 | an `af-id` outside `allowedAfIds` | `403 AF_NOT_ALLOWED` |
+| M05, M06 | a subscriber with only the blank `msisdn-` of the web console; one without identity data | `200` without `gpsi`; `404` |
+| M07, M07b | the SUPI of a GPSI; of the GPSI of an AF | `200` with the SUPI |
+| M08 | `requested-gpsi-type=IMSI` | `400 OPTIONAL_QUERY_PARAM_INCORRECT` |
+| M09 | the identity data and the contexts of the checks below | written |
+| M10 | through the NEF, the AF_ID `af6`, with `gpsi: true` | `200` with the External Identifier of that AF, without `supi` |
+| M11 to M13 | the same with `anonInd`; an AF_ID without `gpsi: true`; a subscriber with only an MSISDN | `200` without `gpsi` |
+| M14, M15 | Ua\* with the external AF `af6.akma.example`; the translations in the log of the UDM | the GPSI in the log of the AF; no translation but those of M10 and M14 |
+| M16 | from the AAnF, the AF_ID `af7`, with `ueId: gpsi`, and `suppFeat: "1"` | `200` with the GPSI of that AF_ID, without `supi`; `suppFeat: "1"` |
+| M17 | the same without `suppFeat` | `403` without cause |
+| M18, M19 | the same as M16 for a subscriber with only an MSISDN; for one without identity data | `200` with the MSISDN; `403` without cause |
+| M20 | the same as M16 with `anonInd` | `200` without `supi` and `gpsi` |
+| M21 | an AF_ID with `ueId: supi`, and `suppFeat: "3"` | `200` with the SUPI, without `gpsi`; `suppFeat: "1"` |
+| M22 | `register-anchorkey` with `gpsi` in place of `supi` | `400 MANDATORY_IE_MISSING` |
+| M23 | the profile of the AAnF at the NRF | `naanf-akma` with `supportedFeatures: "1"` |
+| M24, M25 | Ua\* with the internal AF `af7.akma.example`, with `gpsiSupport: true`; the translations in the log of the UDM | the GPSI in the log of the AF; no translation but those of M16 and M24 |
+
+### 5.9 OCSP and CRLs
+
+The clients are `openssl ocsp`, `openssl s_client -status`, `curl` and the OpenLDAP tools, against the revocation service of each host: `192.168.16.130`, for the operator CA and the CA of the CCF, and `192.168.16.129`, for the CA of K.2.
+
+| Check | Case | Expected |
+|---|---|---|
+| OC01 | OCSP by POST: a valid certificate, a revoked one, one of another CA | `good`; `revoked`, with `keyCompromise`; `unknown` |
+| OC02 | the same by GET | the same; `application/ocsp-response` |
+| OC03 | the response of OC01 and the certificate of the responder | verified with the CA; ECDSA with SHA-384; P-384, only `OCSP Signing`, with `OCSP No Check` |
+| OC04 | a `CertID` in SHA-1; two certificates in one request | `unauthorized`; the two statuses, in order |
+| OC05 | the certificates of the operator CA, of the CA of the CCF and of an API invoker | the responder in the AIA; the TLS feature only in those of the NFs and of `ccf-internal` |
+| OC06 | the certificate of an API invoker, before and after it offboards | `good`; `revoked`, with `cessationOfOperation` |
+| OC07, OC08 | each NF, the AAnF, the NEF, the CCF on each port and the notification server of the AF, in TLS 1.3 and 1.2, with and without SNI | a stapled `good` response |
+| OC09 | `seed` against an `openssl s_server`: a revoked certificate with its response; without it; a certificate with the TLS feature and no response; with a `good` response | refused by the response; by the CRL; by the feature; accepted |
+| OC10 | clients that send their own response in TLS 1.3: a revoked one and the AF, at the AAnF; the AF in CAPIF mode, at the NEF | refused; accepted; accepted, and the NEF gets the CRL of the CA of the CCF even so |
+| OC11 | the revocation service stopped, then started again | the NRF still staples its response; `seed` accepted at the AAnF; the service answers |
+| OC12, OC13 | the AF on K.2 and the responder of its CA | as OC07; as OC01, OC03 and OC04 |
+| OC14 | the client of the UE on K.2, in TLS 1.3 and 1.2, resumed too | the `good` response in each connection, no CRL fetched |
+| OC15 | the client of the UE against `openssl s_server` with the name of the AF: a revoked certificate with its response; without it; a `good` response | refused by the response; by the CRL, which `tcpdump` sees on the PDU session; accepted |
+| LD01, LD07 | the CRL by the `ldap://` name of the certificates of each CA | equal, octet by octet, to the one of the `http://` name |
+| LD02 | the entry of a CA with `*`, with `1.1` and with `-A`; the root DSE | its attributes; only the DN; only their names; `supportedLDAPVersion: 3` and the entries of the CAs |
+| LD03 | an unknown DN; `ldapadd`; StartTLS; a bind with a password; with a name and no password; `ldapwhoami` | errors 32, 53, 2, 49, 53 and 2 |
+| LD04 | the CRL distribution point of the certificates | one, with the `ldap://` and then the `http://` name |
+| LD05 | where the NFs, the AAnF, the CCF, the NEF and the AF got their CRLs | the `ldap://` name, without falling back to HTTP |
+| LD06 | `seed` against a revoked server without a response: the service without its directory; stopped; complete again | refused by the CRL of the `http://` name; refused, without a CRL; refused by the CRL of the `ldap://` name |
+
+### 5.10 The AF and the UE
+
+| Check | Case | Expected |
+|---|---|---|
+| H01 | contexts with `nai-`, `gci-` and `gli-` SUPIs, made by `seed` | the A-KID and the K_AF of the vectors |
+| H03 | the certificate of K.2 and the CRL of its CA | the profiles of TS 33.310 cl. 6.1.3a, 6.1.4a and 6.1a |
+| I01 | an A-KID with the Routing Indicator `012`, which no AAnF of the AF serves | `403 AKMA_KEY_NOT_AVAILABLE`, without a request to the AAnF |
+| I02 | an A-KID with the default Routing Indicator, `0` | Ua\* accepted, with the K_AF of the first AAnF of the list |
+| I03 | at the AF in CAPIF mode, an A-KID of another home network | `403 AKMA_KEY_NOT_AVAILABLE`, without a request |
+| I04 | the headers of the AF at the AAnF | `User-Agent: AF-<NF instance ID>` and `3gpp-Sbi-NF-Peer-Info`, with `srcinst` and `dstinst` |
+| I05 | the AAnF by its IP address, with `https` | the AF does not start |
+| I06 | the key service of the ME, with the FQDN of the AF in fullwidth letters | the K_AF of the FQDN in ASCII, the same of the AAnF |
+| I07 | that AF_ID in fullwidth letters given to another application | the UE does not start |
+
+### 5.11 Notes
 
 - **`sudo` password.** Asked once per run; the script does not touch `sudoers`.
 - **Fixed order.** A failure in the middle does not stop the run: the following checks run in whatever state is left and can fail in cascade. The first `FAIL` in the report is the one that matters.

@@ -18,6 +18,7 @@ import (
 	"github.com/florianoneto07/akma-free5gc/af/akmatls"
 	"github.com/florianoneto07/akma-free5gc/af/uastar"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
+	"github.com/florianoneto07/akma-free5gc/shared/akma/akid"
 )
 
 // KafExpiry is the policy of the AF when a K_AF expires (TS 33.535
@@ -70,12 +71,16 @@ type Configuration struct {
 	NonceLifetime string `yaml:"nonceLifetime,omitempty"`
 	// KafExpiry is "refetch" or "reject".
 	KafExpiry KafExpiry `yaml:"kafExpiry,omitempty"`
-	// AanfURI is the apiRoot of the AAnF, locally configured (TS 33.535
-	// cl. 6.7). The AF is then inside the operator network.
+	// AanfURI is the key of earlier versions, refused: aanfList replaces it.
 	AanfURI string `yaml:"aanfUri,omitempty"`
+	// AanfList are the AAnF instances, locally configured (TS 33.535
+	// cl. 6.7: "unless AAnF information is available by other means, e.g.
+	// locally configured on the AF/NEF"), each with the Routing Indicators it
+	// serves. The AF is then inside the operator network.
+	AanfList []Aanf `yaml:"aanfList,omitempty"`
 	// NefURI is the apiRoot of the NEF. The AF is then outside the operator
 	// network and requests K_AF through the NEF (TS 33.535 cl. 6.3). Exactly
-	// one of aanfUri and nefUri is set.
+	// one of aanfList and nefUri is set.
 	NefURI string `yaml:"nefUri,omitempty"`
 	// NrfURI is the NRF at which the AF registers and that issues the access
 	// token of the NEF API. Without CAPIF, TS 29.522 cl. 6 leaves the token
@@ -88,14 +93,22 @@ type Configuration struct {
 	// Capif makes the AF an API invoker of CAPIF: outside the operator
 	// network, it discovers the NEF at the CAPIF core function and requests
 	// K_AF through it with an access token of the CAPIF core function
-	// (TS 29.522 cl. 7.2; TS 33.535 cl. 6.3). Exactly one of aanfUri, nefUri
-	// and capif is set.
-	Capif *Capif `yaml:"capif,omitempty"`
+	// (TS 29.522 cl. 7.2; TS 33.535 cl. 6.3). One CAPIF core function per
+	// home network, the realm of the A-KIDs (cl. 6.3 step 1: "the AF discovers
+	// the HPLMN of the UE based on the A-KID"). Exactly one of aanfList,
+	// nefUri and capif is set.
+	Capif []Capif `yaml:"capif,omitempty"`
 	// NfInstanceID identifies the AF at the NRF; a random UUID when absent.
 	NfInstanceID string `yaml:"nfInstanceId,omitempty"`
 	// Anonymous requests anonymous user access: the K_AF comes without the
 	// SUPI (TS 33.535 cl. 6.2.2).
 	Anonymous bool `yaml:"anonymous,omitempty"`
+	// GpsiSupport makes the AF negotiate AKMA_GPSI_Support with the AAnF
+	// (TS 29.535 table 5.1.8-1): an AAnF whose local policy gives this AF the
+	// GPSI answers with the GPSI of the UE in place of the SUPI (TS 33.535
+	// cl. 6.2.1 step 8). Only with aanfList: through the NEF, the GPSI is the
+	// policy of the NEF (cl. 6.3 step 5).
+	GpsiSupport bool `yaml:"gpsiSupport,omitempty"`
 	// ClockOffset shifts the clock of the AF, a Go duration ("2h", "-2h").
 	// Test only: it simulates an AF whose clock disagrees with the AAnF's.
 	ClockOffset string `yaml:"clockOffset,omitempty"`
@@ -109,8 +122,32 @@ type SbiTls struct {
 	CA          string `yaml:"ca"`
 }
 
+// Aanf is an AAnF instance known to the AF by local configuration
+// (TS 33.535 cl. 6.7).
+type Aanf struct {
+	// URI is the apiRoot of the AAnF. With https, its host is the FQDN of the
+	// AAnF, not an IP address (TS 29.510 table 6.1.6.2.2-1 NOTE 1; TS 33.501
+	// cl. 13.1.0: the SNI; TS 33.310 cl. 6.1.3c.3: the DNS-ID).
+	URI string `yaml:"uri"`
+	// RoutingIndicators are the Routing Indicators the AAnF serves: one to
+	// four digits, each of them significant (TS 23.003 cl. 2.2B). The A-KID
+	// of the default Routing Indicator, "0", goes to the first AAnF of the
+	// list (TS 33.535 cl. 6.7: "the AAnF NF consumer can select any AAnF
+	// instance within the home network of the UE").
+	RoutingIndicators []string `yaml:"routingIndicators"`
+	// NfInstanceID, when known, is the NF instance ID of the AAnF, the
+	// dstinst of 3gpp-Sbi-NF-Peer-Info (TS 29.500 cl. 5.2.3.2.21).
+	NfInstanceID string `yaml:"nfInstanceId,omitempty"`
+}
+
 // Capif configures the AF as API invoker of CAPIF (TS 23.222; TS 29.222).
 type Capif struct {
+	// Domain is the realm of the A-KIDs of the home network whose NEF this
+	// CAPIF core function exposes: the Home Network Identifier of TS 23.003
+	// cl. 2.2B, such as 5gc.mnc093.mcc208.3gppnetwork.org (TS 33.535 cl. 6.1:
+	// "the realm part shall include Home Network Identifier"). The AF refuses
+	// an A-KID of another realm without a request.
+	Domain string `yaml:"domain"`
 	// CcfURI is the apiRoot of the CAPIF core function on CAPIF-1e, over
 	// HTTPS (TS 33.122 cl. 6.3.1.1).
 	CcfURI string `yaml:"ccfUri"`
@@ -124,8 +161,14 @@ type Capif struct {
 	State      string `yaml:"state"`
 	// NotificationDestination is the URI the AF gives at onboarding and in
 	// the security method (mandatory, TS 29.222 tables 8.4.4.2.2-1 and
-	// 8.5.4.2.2-1).
+	// 8.5.4.2.2-1), over https: the CAPIF core function puts its host in the
+	// certificate of the API invoker, and notifies the AF there over TLS.
 	NotificationDestination string `yaml:"notificationDestination"`
+	// NotificationListen is the TCP address at which the AF serves the
+	// notifications of the CAPIF core function, on the path of
+	// NotificationDestination, in mutual TLS with the certificate of the API
+	// invoker (TS 29.222 cl. 8.5.3.2). Without it, the AF serves none.
+	NotificationListen string `yaml:"notificationListen,omitempty"`
 	// APIScheme is the scheme of the apiRoot of the discovered APIs,
 	// "http" or "https" (TS 29.501 cl. 4.4.1); https when absent.
 	APIScheme string `yaml:"apiScheme,omitempty"`
@@ -153,6 +196,12 @@ type Profile struct {
 	// the configuration file.
 	Certificate string `yaml:"certificate,omitempty"`
 	Key         string `yaml:"key,omitempty"`
+	// CA is the PEM file of the CA that issued Certificate, for digest-tls:
+	// with it, the AF asks the OCSP responder for the response of its
+	// certificate, checks it and sends it in the handshake (TS 33.310
+	// cl. 6.1b). Without it, the certificate goes without a response. A
+	// relative path is relative to the configuration file.
+	CA string `yaml:"ca,omitempty"`
 }
 
 // Logger holds the log settings, as in the free5GC configurations.
@@ -173,15 +222,18 @@ type Settings struct {
 	Qop           []string
 	NonceLifetime time.Duration
 	KafExpiry     KafExpiry
-	AanfURI       string
-	NefURI        string
-	NrfURI        string
-	Capif         *Capif
-	SbiTls        *SbiTls
-	NfInstanceID  string
-	Anonymous     bool
-	ClockOffset   time.Duration
-	Logger        Logger
+	// Aanfs are the AAnF instances, with the trailing "/" of their URI
+	// removed and their Routing Indicators checked.
+	Aanfs        []Aanf
+	NefURI       string
+	NrfURI       string
+	Capif        []Capif
+	SbiTls       *SbiTls
+	NfInstanceID string
+	Anonymous    bool
+	GpsiSupport  bool
+	ClockOffset  time.Duration
+	Logger       Logger
 }
 
 // Load reads and validates path.
@@ -199,7 +251,8 @@ func Load(path string) (*Settings, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(path)
-	if c := s.Capif; c != nil {
+	for i := range s.Capif {
+		c := &s.Capif[i]
 		for _, f := range []*string{&c.CcfCA, &c.Credential, &c.State} {
 			if !filepath.IsAbs(*f) {
 				*f = filepath.Join(dir, *f)
@@ -222,6 +275,9 @@ func Load(path string) (*Settings, error) {
 		}
 		if p.Key != "" && !filepath.IsAbs(p.Key) {
 			s.Profiles[i].Key = filepath.Join(dir, p.Key)
+		}
+		if p.CA != "" && !filepath.IsAbs(p.CA) {
+			s.Profiles[i].CA = filepath.Join(dir, p.CA)
 		}
 	}
 	return s, nil
@@ -250,13 +306,22 @@ func (c Config) Settings() (*Settings, error) {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	var aanfs []Aanf
+	if cf.AanfURI != "" {
+		errs = append(errs, errors.New("aanfUri: replaced by aanfList, each AAnF with the Routing Indicators "+
+			"it serves (TS 33.535 cl. 6.7)"))
+	}
+	if cf.GpsiSupport && len(cf.AanfList) == 0 {
+		errs = append(errs, errors.New("gpsiSupport: only with aanfList; through the NEF, "+
+			"the GPSI is the local policy of the NEF (TS 33.535 cl. 6.3 step 5)"))
+	}
 	switch {
-	case cf.AanfURI != "" && cf.NefURI != "":
-		errs = append(errs, errors.New("aanfUri and nefUri: set only one of them"))
-	case cf.Capif != nil && (cf.AanfURI != "" || cf.NefURI != "" || cf.NrfURI != ""):
-		errs = append(errs, errors.New("capif: aanfUri, nefUri and nrfUri are not used with it"))
-	case cf.Capif != nil:
-		errs = append(errs, checkCapif(cf.Capif)...)
+	case len(cf.AanfList) > 0 && cf.NefURI != "":
+		errs = append(errs, errors.New("aanfList and nefUri: set only one of them"))
+	case len(cf.Capif) > 0 && (len(cf.AanfList) > 0 || cf.NefURI != "" || cf.NrfURI != ""):
+		errs = append(errs, errors.New("capif: aanfList, nefUri and nrfUri are not used with it"))
+	case len(cf.Capif) > 0:
+		errs = append(errs, checkCapifList(cf.Capif)...)
 	case cf.NefURI != "":
 		if !isAPIRoot(cf.NefURI) {
 			errs = append(errs, fmt.Errorf("nefUri: %q is not an http(s) apiRoot", cf.NefURI))
@@ -264,8 +329,12 @@ func (c Config) Settings() (*Settings, error) {
 		if !isAPIRoot(cf.NrfURI) {
 			errs = append(errs, fmt.Errorf("nrfUri: %q is not an http(s) apiRoot (required with nefUri)", cf.NrfURI))
 		}
-	case !isAPIRoot(cf.AanfURI):
-		errs = append(errs, fmt.Errorf("aanfUri: %q is not an http(s) apiRoot", cf.AanfURI))
+	case len(cf.AanfList) == 0:
+		errs = append(errs, errors.New("aanfList, nefUri or capif: one of them is required"))
+	default:
+		var aanfErrs []error
+		aanfs, aanfErrs = checkAanfList(cf.AanfList, cf.SbiTls != nil)
+		errs = append(errs, aanfErrs...)
 	}
 	if t := cf.SbiTls; t != nil && (t.Certificate == "" || t.Key == "" || t.CA == "") {
 		errs = append(errs, errors.New("sbiTls: certificate, key and ca are required"))
@@ -279,17 +348,17 @@ func (c Config) Settings() (*Settings, error) {
 
 	s := &Settings{
 		AfID: id, FQDN: cf.FQDN, Profiles: profiles, Path: cf.Path, Qop: cf.Qop,
-		NonceLifetime: DefaultNonceLifetime, KafExpiry: cf.KafExpiry, AanfURI: strings.TrimRight(cf.AanfURI, "/"),
+		NonceLifetime: DefaultNonceLifetime, KafExpiry: cf.KafExpiry, Aanfs: aanfs,
 		NefURI: strings.TrimRight(cf.NefURI, "/"), NrfURI: strings.TrimRight(cf.NrfURI, "/"),
-		NfInstanceID: nfID, Anonymous: cf.Anonymous, SbiTls: cf.SbiTls, Logger: c.Logger,
+		NfInstanceID: nfID, Anonymous: cf.Anonymous, GpsiSupport: cf.GpsiSupport, SbiTls: cf.SbiTls, Logger: c.Logger,
 	}
-	if cf.Capif != nil {
-		capif := *cf.Capif
+	for _, capif := range cf.Capif {
+		capif.Domain = strings.ToLower(capif.Domain)
 		capif.CcfURI = strings.TrimRight(capif.CcfURI, "/")
 		if capif.APIScheme == "" {
 			capif.APIScheme = "https"
 		}
-		s.Capif = &capif
+		s.Capif = append(s.Capif, capif)
 	}
 	if s.Path == "" {
 		s.Path = DefaultPath
@@ -363,7 +432,7 @@ func checkProfiles(cf Configuration) ([]Profile, error) {
 			}
 		case akmatls.ProfilePSKTLS13, akmatls.ProfilePSKTLS12, akmatls.ProfilePSKDTLS13, akmatls.ProfilePSKDTLS12,
 			akmatls.ProfileOSCORE, akmatls.ProfileDigestHTTP:
-			if p.Certificate != "" || p.Key != "" {
+			if p.Certificate != "" || p.Key != "" || p.CA != "" {
 				errs = append(errs, fmt.Errorf("%s: %s takes no certificate", where, p.Type))
 			}
 		default:
@@ -390,29 +459,115 @@ func transport(profile string) string {
 	return "tcp/"
 }
 
-// checkCapif validates the capif section.
-func checkCapif(c *Capif) []error {
+// checkAanfList validates the AAnF instances and returns them with the
+// trailing "/" of their URI removed. sbiTls tells whether the AF has the TLS
+// client of the SBI, which an https URI needs.
+func checkAanfList(list []Aanf, sbiTls bool) ([]Aanf, []error) {
 	var errs []error
+	out := make([]Aanf, 0, len(list))
+	for i, a := range list {
+		where := fmt.Sprintf("aanfList[%d]", i)
+		a.URI = strings.TrimRight(a.URI, "/")
+		if u, err := url.Parse(a.URI); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("%s.uri: %q is not an http(s) apiRoot", where, a.URI))
+		} else if u.Scheme == "https" {
+			// TS 29.510 table 6.1.6.2.2-1 NOTE 1: with https, the target URI
+			// is built from the FQDN, which goes in the SNI (TS 33.501
+			// cl. 13.1.0) and is checked against the DNS-ID of the
+			// certificate (TS 33.310 cl. 6.1.3c.3).
+			if net.ParseIP(u.Hostname()) != nil || !isHostname(u.Hostname()) {
+				errs = append(errs, fmt.Errorf("%s.uri: with https, the host is the FQDN of the AAnF, not %q "+
+					"(TS 29.510 table 6.1.6.2.2-1 NOTE 1; TS 33.501 cl. 13.1.0)", where, u.Hostname()))
+			}
+			if !sbiTls {
+				errs = append(errs, fmt.Errorf("%s.uri: https needs sbiTls, the TLS client of the SBI", where))
+			}
+		}
+		if len(a.RoutingIndicators) == 0 {
+			errs = append(errs, fmt.Errorf("%s.routingIndicators: at least one Routing Indicator", where))
+		}
+		for j, r := range a.RoutingIndicators {
+			if _, err := akid.ParseRID(r); err != nil {
+				errs = append(errs, fmt.Errorf("%s.routingIndicators[%d]: %q is not one to four digits "+
+					"(TS 23.003 cl. 2.2B)", where, j, r))
+			}
+		}
+		if a.NfInstanceID != "" {
+			if _, err := uuid.Parse(a.NfInstanceID); err != nil {
+				errs = append(errs, fmt.Errorf("%s.nfInstanceId: %q is not a UUID", where, a.NfInstanceID))
+			}
+		}
+		out = append(out, a)
+	}
+	return out, errs
+}
+
+// checkCapifList validates the capif entries: one per home network, each
+// with a state of its own.
+func checkCapifList(list []Capif) []error {
+	var errs []error
+	domains := map[string]int{}
+	states := map[string]int{}
+	listens := map[string]int{}
+	for i, c := range list {
+		where := fmt.Sprintf("capif[%d]", i)
+		errs = append(errs, checkCapif(where, &c)...)
+		if d := strings.ToLower(c.Domain); d != "" {
+			if j, ok := domains[d]; ok {
+				errs = append(errs, fmt.Errorf("%s.domain: %s already in capif[%d]", where, c.Domain, j))
+			}
+			domains[d] = i
+		}
+		if c.State != "" {
+			if j, ok := states[c.State]; ok {
+				errs = append(errs, fmt.Errorf("%s.state: %s already used by capif[%d]", where, c.State, j))
+			}
+			states[c.State] = i
+		}
+		if c.NotificationListen != "" {
+			if j, ok := listens[c.NotificationListen]; ok {
+				errs = append(errs, fmt.Errorf("%s.notificationListen: %s already used by capif[%d]", where,
+					c.NotificationListen, j))
+			}
+			listens[c.NotificationListen] = i
+		}
+	}
+	return errs
+}
+
+// checkCapif validates one capif entry; where names it in the errors.
+func checkCapif(where string, c *Capif) []error {
+	var errs []error
+	if !isHostname(c.Domain) {
+		errs = append(errs, fmt.Errorf("%s.domain: %q is not a DNS name, the realm of the A-KIDs (TS 33.535 cl. 6.1)",
+			where, c.Domain))
+	}
 	if u, err := url.Parse(c.CcfURI); err != nil || u.Scheme != "https" || u.Host == "" {
-		errs = append(errs, fmt.Errorf("capif.ccfUri: %q is not an https apiRoot (CAPIF-1e is over TLS)", c.CcfURI))
+		errs = append(errs, fmt.Errorf("%s.ccfUri: %q is not an https apiRoot (CAPIF-1e is over TLS)", where, c.CcfURI))
 	}
 	for name, f := range map[string]string{"ccfCa": c.CcfCA, "credential": c.Credential, "state": c.State} {
 		if f == "" {
-			errs = append(errs, fmt.Errorf("capif.%s: a file is required", name))
+			errs = append(errs, fmt.Errorf("%s.%s: a file is required", where, name))
 		}
 	}
-	if u, err := url.Parse(c.NotificationDestination); err != nil || !u.IsAbs() || u.Host == "" {
-		errs = append(errs, fmt.Errorf("capif.notificationDestination: %q is not an absolute URI",
-			c.NotificationDestination))
+	if u, err := url.Parse(c.NotificationDestination); err != nil || u.Scheme != "https" || u.Host == "" {
+		errs = append(errs, fmt.Errorf("%s.notificationDestination: %q is not an absolute https URI "+
+			"(the CCF notifies over TLS)", where, c.NotificationDestination))
+	}
+	if c.NotificationListen != "" {
+		if _, port, err := net.SplitHostPort(c.NotificationListen); err != nil || port == "" {
+			errs = append(errs, fmt.Errorf("%s.notificationListen: %q is not a host:port", where,
+				c.NotificationListen))
+		}
 	}
 	switch c.APIScheme {
 	case "http":
 	case "", "https":
 		if c.AefCA == "" {
-			errs = append(errs, errors.New("capif.aefCa: a file is required with https"))
+			errs = append(errs, fmt.Errorf("%s.aefCa: a file is required with https", where))
 		}
 	default:
-		errs = append(errs, fmt.Errorf("capif.apiScheme: %q is neither http nor https", c.APIScheme))
+		errs = append(errs, fmt.Errorf("%s.apiScheme: %q is neither http nor https", where, c.APIScheme))
 	}
 	return errs
 }

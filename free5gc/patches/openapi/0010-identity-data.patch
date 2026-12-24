@@ -1,0 +1,15 @@
+diff --git a/models/model_identity_data.go b/models/model_identity_data.go
+index b5c963b..ce493d8 100644
+--- a/models/model_identity_data.go
++++ b/models/model_identity_data.go
+@@ -19,4 +19,10 @@ type IdentityData struct {
+ 	AllowedAfIds []string `json:"allowedAfIds,omitempty" yaml:"allowedAfIds" bson:"allowedAfIds,omitempty"`
+ 	// A map (list of key-value pairs where AppPortId serves as key) of GPSIs.
+ 	ApplicationPortIds map[string]string `json:"applicationPortIds,omitempty" yaml:"applicationPortIds" bson:"applicationPortIds,omitempty"`
++	// A map (list of key-value pairs where AF ID serves as key) of GPSIs
++	// (3GPP TS 29.505 table 5.4.2.7-1).
++	AfIdGpsis map[string]string `json:"afIdGpsis,omitempty" yaml:"afIdGpsis" bson:"afIdGpsis,omitempty"`
++	// A map (list of key-value pairs where MTC Provider Information serves
++	// as key) of GPSIs (3GPP TS 29.505 table 5.4.2.7-1).
++	MtcProviderGpsis map[string]string `json:"mtcProviderGpsis,omitempty" yaml:"mtcProviderGpsis" bson:"mtcProviderGpsis,omitempty"`
+ }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/florianoneto07/akma-free5gc/free5gc/aanf/pkg/factory"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/afid"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/akid"
 	"github.com/florianoneto07/akma-free5gc/shared/akma/codec"
@@ -87,7 +88,7 @@ func TestApplicationKeyMatchesOracle(t *testing.T) {
 	s := NewStore()
 	s.Register(f.supi, f.id, f.akidStr, f.kAkma)
 
-	supi, kaf, expiry, err := s.ApplicationKey(f.id, f.af, time.Hour)
+	supi, kaf, expiry, err := s.ApplicationKey(f.id, f.af, time.Hour, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,13 +109,13 @@ func TestAKIDTextualVariants(t *testing.T) {
 
 	variant := f.id
 	variant.Realm = "5GC.MNC093.MCC208.3GPPNETWORK.ORG"
-	if _, _, _, err := s.ApplicationKey(variant, f.af, time.Hour); err != nil {
+	if _, _, _, err := s.ApplicationKey(variant, f.af, time.Hour, ""); err != nil {
 		t.Errorf("realm in upper case: %v", err)
 	}
 	// RID "000" is not RID "0000".
 	variant = f.id
 	variant.RID = "000"
-	if _, _, _, err := s.ApplicationKey(variant, f.af, time.Hour); err != ErrKAkmaNotPresent {
+	if _, _, _, err := s.ApplicationKey(variant, f.af, time.Hour, ""); err != ErrKAkmaNotPresent {
 		t.Errorf("RID 000: err = %v, want ErrKAkmaNotPresent", err)
 	}
 }
@@ -122,7 +123,7 @@ func TestAKIDTextualVariants(t *testing.T) {
 func TestUnknownAKID(t *testing.T) {
 	f := newFixture(t)
 	s := NewStore()
-	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour); err != ErrKAkmaNotPresent {
+	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, ""); err != ErrKAkmaNotPresent {
 		t.Errorf("err = %v, want ErrKAkmaNotPresent", err)
 	}
 }
@@ -138,7 +139,7 @@ func TestReRegistrationReplacesPair(t *testing.T) {
 	if s.Register(f.supi, f.id, f.akidStr, f.kAkma) {
 		t.Error("first registration reported as replacement")
 	}
-	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour); err != nil {
+	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -146,14 +147,14 @@ func TestReRegistrationReplacesPair(t *testing.T) {
 	if !s.Register(f.supi, newID, "new", otherKey(1)) {
 		t.Error("re-registration not reported as replacement")
 	}
-	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour); err != ErrKAkmaNotPresent {
+	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, ""); err != ErrKAkmaNotPresent {
 		t.Errorf("old A-KID: err = %v, want ErrKAkmaNotPresent", err)
 	}
 	if n := s.AfKeyCount(f.supi); n != 1 {
 		t.Errorf("K_AF records after re-registration = %d, want 1", n)
 	}
 
-	_, kaf, _, err := s.ApplicationKey(newID, f.af, time.Hour)
+	_, kaf, _, err := s.ApplicationKey(newID, f.af, time.Hour, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +178,7 @@ func TestKafReusedUntilExpiry(t *testing.T) {
 	s.SetClock(c.now)
 	s.Register(f.supi, f.id, f.akidStr, f.kAkma)
 
-	_, _, e1, err := s.ApplicationKey(f.id, f.af, time.Hour)
+	_, _, e1, err := s.ApplicationKey(f.id, f.af, time.Hour, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,12 +186,12 @@ func TestKafReusedUntilExpiry(t *testing.T) {
 		t.Errorf("expiry = %v, want %v", e1, want)
 	}
 	c.advance(30 * time.Minute)
-	_, _, e2, _ := s.ApplicationKey(f.id, f.af, time.Hour)
+	_, _, e2, _ := s.ApplicationKey(f.id, f.af, time.Hour, "")
 	if !e2.Equal(e1) {
 		t.Errorf("expiry changed before expiration: %v -> %v", e1, e2)
 	}
 	c.advance(30 * time.Minute)
-	_, kaf, e3, _ := s.ApplicationKey(f.id, f.af, time.Hour)
+	_, kaf, e3, _ := s.ApplicationKey(f.id, f.af, time.Hour, "")
 	if !e3.After(e1) {
 		t.Errorf("expiry not renewed after expiration: %v", e3)
 	}
@@ -204,7 +205,7 @@ func TestRemove(t *testing.T) {
 	f := newFixture(t)
 	s := NewStore()
 	s.Register(f.supi, f.id, f.akidStr, f.kAkma)
-	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour); err != nil {
+	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !s.Remove(f.supi) {
@@ -213,7 +214,7 @@ func TestRemove(t *testing.T) {
 	if _, ok := s.Context(f.supi); ok {
 		t.Error("context still present")
 	}
-	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour); err != ErrKAkmaNotPresent {
+	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, ""); err != ErrKAkmaNotPresent {
 		t.Errorf("err = %v, want ErrKAkmaNotPresent", err)
 	}
 	if s.Remove(f.supi) {
@@ -230,7 +231,7 @@ func TestSameAKIDForAnotherSupi(t *testing.T) {
 	s.Register("imsi-208930000000002", f.id, f.akidStr, otherKey(2))
 	s.Remove(f.supi)
 
-	supi, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour)
+	supi, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, "")
 	if err != nil || supi != "imsi-208930000000002" {
 		t.Errorf("got (%s, %v), want the second SUPI", supi, err)
 	}
@@ -245,7 +246,7 @@ func TestConcurrentAccess(t *testing.T) {
 			defer func() { done <- struct{}{} }()
 			for j := 0; j < 200; j++ {
 				s.Register(f.supi, f.id, f.akidStr, f.kAkma)
-				_, _, _, _ = s.ApplicationKey(f.id, f.af, time.Hour)
+				_, _, _, _ = s.ApplicationKey(f.id, f.af, time.Hour, "")
 				if j%50 == 0 {
 					s.Remove(f.supi)
 				}
@@ -301,5 +302,76 @@ func TestRefreshDue(t *testing.T) {
 	c.advance(time.Minute)
 	if _, due := s.RefreshDue(f.supi, time.Minute, 5*time.Minute); !due {
 		t.Fatal("refresh not due for the new K_AKMA at the policy age")
+	}
+}
+
+// The GPSI given to an AF is kept with its K_AF (TS 33.535 cl. 6.2.1 step 4),
+// replaced by the one of the next request, and removed with the context
+// (cl. 6.6.1 step 3). Supi finds the UE of a current K_AKMA only.
+func TestGpsiKeptWithKaf(t *testing.T) {
+	f := newFixture(t)
+	s := NewStore()
+	if _, err := s.Supi(f.id); err != ErrKAkmaNotPresent {
+		t.Fatalf("Supi before registration: %v", err)
+	}
+	s.Register(f.supi, f.id, f.akidStr, f.kAkma)
+	if supi, err := s.Supi(f.id); err != nil || supi != f.supi {
+		t.Fatalf("Supi = %q, %v", supi, err)
+	}
+	if _, _, _, err := s.ApplicationKey(f.id, f.af, time.Hour, "extid-ue1@akma.example"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.AfGpsi(f.supi, f.af); got != "extid-ue1@akma.example" {
+		t.Errorf("GPSI = %q", got)
+	}
+	// The K_AF is reused; the GPSI is the one of the latest request.
+	_, kaf, _, _ := s.ApplicationKey(f.id, f.af, time.Hour, "msisdn-5511999990001")
+	if kaf != f.kaf || s.AfGpsi(f.supi, f.af) != "msisdn-5511999990001" {
+		t.Errorf("K_AF reused %v, GPSI %q", kaf == f.kaf, s.AfGpsi(f.supi, f.af))
+	}
+	// A request without a GPSI, anonymous or through a NEF, keeps it.
+	_, kaf, _, _ = s.ApplicationKey(f.id, f.af, time.Hour, "")
+	if kaf != f.kaf || s.AfGpsi(f.supi, f.af) != "msisdn-5511999990001" {
+		t.Errorf("after a request without a GPSI: K_AF reused %v, GPSI %q", kaf == f.kaf, s.AfGpsi(f.supi, f.af))
+	}
+	// A new K_AKMA: the old A-KID no longer identifies one.
+	s.Register(f.supi, otherAKID(f.id, 1), "other", otherKey(1))
+	if _, err := s.Supi(f.id); err != ErrKAkmaNotPresent {
+		t.Errorf("Supi of the replaced A-KID: %v", err)
+	}
+	s.Remove(f.supi)
+	if got := s.AfGpsi(f.supi, f.af); got != "" {
+		t.Errorf("GPSI after the removal: %q", got)
+	}
+}
+
+// The GPSI policy of each AF_ID; an AF_ID in two entries with different
+// ueId values is refused.
+func TestAfPolicyGpsi(t *testing.T) {
+	const af1, af7 = "af1.akma.example.FF00000001", "af7.akma.example.FF00000001"
+	const inst = "2170454b-4cfa-406a-a77c-2137042b54b4"
+	p, err := NewAfPolicy([]factory.AuthorizedAf{
+		{AfId: af1, NfInstanceIds: []string{inst}},
+		{AfId: af7, NfInstanceIds: []string{inst}, UeId: factory.UeIdGpsi},
+		{AfId: af7, NfInstanceIds: []string{"e4b00d27-d8ed-473f-9f93-af78e87fc0ce"}, UeId: factory.UeIdGpsi},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{af1: false, af7: true} {
+		a, _ := afid.Parse(id)
+		if p.Gpsi(a) != want {
+			t.Errorf("Gpsi(%s) = %v", id, !want)
+		}
+	}
+	if got := p.GpsiAfIds(); len(got) != 1 || got[0] != af7 {
+		t.Errorf("GpsiAfIds = %v", got)
+	}
+	_, err = NewAfPolicy([]factory.AuthorizedAf{
+		{AfId: af7, NfInstanceIds: []string{inst}, UeId: factory.UeIdGpsi},
+		{AfId: af7, NfInstanceIds: []string{inst}},
+	})
+	if err == nil {
+		t.Error("an AF_ID with ueId gpsi and supi accepted")
 	}
 }

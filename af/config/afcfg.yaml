@@ -20,6 +20,7 @@ configuration:
       listen: 192.168.16.129:8443
       certificate: ../build/cert/af1.akma.example.pem
       key: ../build/cert/af1.akma.example.key
+      ca: ../build/cert/ca.pem # the issuer of the certificate: the OCSP request and the check of the response
     # TLS 1.3 with K_AF as pre-shared key, psk_dhe_ke (TS 24.109 K.3.3).
     # AF_ID <FQDN>.0100000007. Needs an AF built with wolfSSL.
     - type: psk-tls13
@@ -57,10 +58,25 @@ configuration:
   # When a K_AF expires: refetch (request it again from the AAnF) or reject
   # (answer 403 KAF_EXPIRED) (TS 33.535 cl. 6.4.2).
   kafExpiry: refetch
-  # AAnF apiRoot, locally configured (TS 33.535 cl. 6.7). The AAnF authorizes
+  # AAnF instances, locally configured (TS 33.535 cl. 6.7), each with the
+  # Routing Indicators it serves (routingIndicators of its aanfcfg.yaml): the
+  # AF requests K_AF from the AAnF of the Routing Indicator of the A-KID, and
+  # refuses an A-KID whose Routing Indicator no AAnF serves without a request.
+  # The default Routing Indicator, "0", goes to the first AAnF. With https, the
+  # AAnF by its FQDN (TS 29.510 table 6.1.6.2.2-1 NOTE 1). The AAnF authorizes
   # each AF_ID for the NF instance of the certificate of sbiTls
   # (akma.authorizedAfs of aanfcfg.yaml).
-  aanfUri: https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010
+  aanfList:
+    - uri: https://aanf.5gc.mnc093.mcc208.3gppnetwork.org:8010
+      routingIndicators: ["0000"] # quote them, every digit is significant
+      # NF instance ID of the AAnF (nfInstanceId of aanfcfg.yaml), optional:
+      # the dstinst of 3gpp-Sbi-NF-Peer-Info (TS 29.500 cl. 5.2.3.2.21)
+      nfInstanceId: b6f417f0-06fa-4c38-b291-33066f5a5fe7
+  # true: negotiate AKMA_GPSI_Support with the AAnF (TS 29.535 table 5.1.8-1).
+  # An AAnF whose local policy gives an AF_ID of this AF the GPSI (ueId: gpsi
+  # in akma.authorizedAfs of aanfcfg.yaml) then answers with the GPSI of the UE
+  # in place of the SUPI (TS 33.535 cl. 6.2.1 step 8). Off by default.
+  # gpsiSupport: true
   # NF instance ID of this AF: the one of its certificate (TS 33.310 cl. 6.1.3c.3).
   nfInstanceId: 2170454b-4cfa-406a-a77c-2137042b54b4
   # The AF as NF of type AF, a TLS client of the SBI (TS 33.501 cl. 13.1.0):
